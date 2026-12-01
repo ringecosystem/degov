@@ -112,7 +112,10 @@ pub async fn read_timelock_proposal_link_backfill_page(
     .bind(&context.dao_code)
     .bind(&context.contract_set_id)
     .bind(&governor_address)
-    .bind(usize_to_i32(batch_size, "timelock proposal link backfill batch_size")?)
+    .bind(usize_to_i32(
+        batch_size,
+        "timelock proposal link backfill batch_size",
+    )?)
     .fetch_all(pool)
     .await?;
 
@@ -265,7 +268,10 @@ async fn read_timelock_proposal_link_context(
                 .bind(&context.contract_set_id)
                 .bind(&queued.common.block_number)
                 .bind(queued.common.block_timestamp.as_deref())
-                .bind(u64_to_i32(queued.common.log_index, "proposal_queued.log_index")?)
+                .bind(u64_to_i32(
+                    queued.common.log_index,
+                    "proposal_queued.log_index",
+                )?)
                 .bind(u64_to_i32(
                     queued.common.transaction_index,
                     "proposal_queued.transaction_index",
@@ -311,7 +317,10 @@ async fn read_timelock_proposal_link_context(
             .bind(normalize_identifier(&queued.common.transaction_hash))
             .bind(&queued.common.block_number)
             .bind(queued.common.block_timestamp.as_deref())
-            .bind(u64_to_i32(queued.common.log_index, "proposal_queued.log_index")?)
+            .bind(u64_to_i32(
+                queued.common.log_index,
+                "proposal_queued.log_index",
+            )?)
             .bind(u64_to_i32(
                 queued.common.transaction_index,
                 "proposal_queued.transaction_index",
@@ -347,8 +356,9 @@ fn insert_link_from_row(
         queue_transaction_hash: row.get("queue_transaction_hash"),
         queue_block_number: row.get("queue_block_number"),
         queue_block_timestamp: row.get("queue_block_timestamp"),
-        queue_log_index: u64::try_from(row.get::<i32, _>("queue_log_index"))
-            .map_err(|_| PostgresIndexerRunnerStoreError::new("queue_log_index cannot be negative"))?,
+        queue_log_index: u64::try_from(row.get::<i32, _>("queue_log_index")).map_err(|_| {
+            PostgresIndexerRunnerStoreError::new("queue_log_index cannot be negative")
+        })?,
         queue_transaction_index: u64::try_from(row.get::<i32, _>("queue_transaction_index"))
             .map_err(|_| {
                 PostgresIndexerRunnerStoreError::new("queue_transaction_index cannot be negative")
@@ -371,6 +381,8 @@ async fn upsert_timelock_operation(
     transaction: &mut Transaction<'_, Postgres>,
     row: &TimelockOperationWrite,
 ) -> Result<(), PostgresIndexerRunnerStoreError> {
+    // Older versions left the operation's log index at its initial insert.
+    // The existing event hints disambiguate same-block lifecycle writes.
     sqlx::query(
         "INSERT INTO timelock_operation (
             id, contract_set_id, chain_id, dao_code, governor_address, timelock_address, contract_address,
@@ -391,7 +403,22 @@ async fn upsert_timelock_operation(
              proposal_id = COALESCE(timelock_operation.proposal_id, EXCLUDED.proposal_id),
              predecessor = COALESCE(EXCLUDED.predecessor, timelock_operation.predecessor),
              salt = COALESCE(EXCLUDED.salt, timelock_operation.salt),
-             state = CASE
+             call_count = COALESCE(EXCLUDED.call_count, timelock_operation.call_count),
+             executed_call_count = COALESCE(EXCLUDED.executed_call_count, timelock_operation.executed_call_count),
+             (state, log_index, transaction_index,
+              delay_seconds, ready_at, expires_at,
+              queued_block_number, queued_block_timestamp, queued_transaction_hash,
+              cancelled_block_number, cancelled_block_timestamp, cancelled_transaction_hash,
+              executed_block_number, executed_block_timestamp, executed_transaction_hash) = (
+              SELECT CASE
+                WHEN lifecycle.older THEN timelock_operation.state
+                WHEN lifecycle.newer
+                     AND blocks.stored IS NOT NULL
+                     AND (timelock_operation.state = 'Cancelled' OR
+                          (timelock_operation.state = 'Ready' AND EXCLUDED.cancelled_block_number >= blocks.stored))
+                     AND EXCLUDED.state IN ('Waiting', 'Queued', 'Ready')
+                     AND EXCLUDED.queued_block_number = blocks.incoming
+                THEN EXCLUDED.state
                  WHEN CASE EXCLUDED.state
                          WHEN 'Cancelled' THEN 4
                          WHEN 'Done' THEN 3
@@ -413,21 +440,95 @@ async fn upsert_timelock_operation(
                       END
                  THEN EXCLUDED.state
                  ELSE timelock_operation.state
-             END,
-             call_count = COALESCE(EXCLUDED.call_count, timelock_operation.call_count),
-             executed_call_count = COALESCE(EXCLUDED.executed_call_count, timelock_operation.executed_call_count),
-             delay_seconds = COALESCE(EXCLUDED.delay_seconds, timelock_operation.delay_seconds),
-             ready_at = COALESCE(EXCLUDED.ready_at, timelock_operation.ready_at),
-             expires_at = COALESCE(EXCLUDED.expires_at, timelock_operation.expires_at),
-             queued_block_number = COALESCE(EXCLUDED.queued_block_number, timelock_operation.queued_block_number),
-             queued_block_timestamp = COALESCE(EXCLUDED.queued_block_timestamp, timelock_operation.queued_block_timestamp),
-             queued_transaction_hash = COALESCE(EXCLUDED.queued_transaction_hash, timelock_operation.queued_transaction_hash),
-             cancelled_block_number = COALESCE(EXCLUDED.cancelled_block_number, timelock_operation.cancelled_block_number),
-             cancelled_block_timestamp = COALESCE(EXCLUDED.cancelled_block_timestamp, timelock_operation.cancelled_block_timestamp),
-             cancelled_transaction_hash = COALESCE(EXCLUDED.cancelled_transaction_hash, timelock_operation.cancelled_transaction_hash),
-             executed_block_number = COALESCE(EXCLUDED.executed_block_number, timelock_operation.executed_block_number),
-             executed_block_timestamp = COALESCE(EXCLUDED.executed_block_timestamp, timelock_operation.executed_block_timestamp),
-             executed_transaction_hash = COALESCE(EXCLUDED.executed_transaction_hash, timelock_operation.executed_transaction_hash)",
+                END,
+                CASE WHEN lifecycle.newer THEN EXCLUDED.log_index ELSE stored_order.log_index END,
+                CASE WHEN lifecycle.newer THEN EXCLUDED.transaction_index ELSE timelock_operation.transaction_index END,
+                CASE WHEN lifecycle.older
+                     THEN COALESCE(timelock_operation.delay_seconds, EXCLUDED.delay_seconds)
+                     ELSE COALESCE(EXCLUDED.delay_seconds, timelock_operation.delay_seconds)
+                 END,
+                CASE WHEN lifecycle.older
+                     THEN COALESCE(timelock_operation.ready_at, EXCLUDED.ready_at)
+                     ELSE COALESCE(EXCLUDED.ready_at, timelock_operation.ready_at)
+                 END,
+                CASE WHEN lifecycle.older
+                     THEN COALESCE(timelock_operation.expires_at, EXCLUDED.expires_at)
+                     ELSE COALESCE(EXCLUDED.expires_at, timelock_operation.expires_at)
+                 END,
+                CASE WHEN lifecycle.older
+                     THEN COALESCE(timelock_operation.queued_block_number, EXCLUDED.queued_block_number)
+                     ELSE COALESCE(EXCLUDED.queued_block_number, timelock_operation.queued_block_number)
+                 END,
+                CASE WHEN lifecycle.older
+                     THEN COALESCE(timelock_operation.queued_block_timestamp, EXCLUDED.queued_block_timestamp)
+                     ELSE COALESCE(EXCLUDED.queued_block_timestamp, timelock_operation.queued_block_timestamp)
+                 END,
+                CASE WHEN lifecycle.older
+                     THEN COALESCE(timelock_operation.queued_transaction_hash, EXCLUDED.queued_transaction_hash)
+                     ELSE COALESCE(EXCLUDED.queued_transaction_hash, timelock_operation.queued_transaction_hash)
+                 END,
+                CASE WHEN lifecycle.older
+                     THEN COALESCE(timelock_operation.cancelled_block_number, EXCLUDED.cancelled_block_number)
+                     ELSE COALESCE(EXCLUDED.cancelled_block_number, timelock_operation.cancelled_block_number)
+                 END,
+                CASE WHEN lifecycle.older
+                     THEN COALESCE(timelock_operation.cancelled_block_timestamp, EXCLUDED.cancelled_block_timestamp)
+                     ELSE COALESCE(EXCLUDED.cancelled_block_timestamp, timelock_operation.cancelled_block_timestamp)
+                 END,
+                CASE WHEN lifecycle.older
+                     THEN COALESCE(timelock_operation.cancelled_transaction_hash, EXCLUDED.cancelled_transaction_hash)
+                     ELSE COALESCE(EXCLUDED.cancelled_transaction_hash, timelock_operation.cancelled_transaction_hash)
+                 END,
+                CASE WHEN lifecycle.older
+                     THEN COALESCE(timelock_operation.executed_block_number, EXCLUDED.executed_block_number)
+                     ELSE COALESCE(EXCLUDED.executed_block_number, timelock_operation.executed_block_number)
+                 END,
+                CASE WHEN lifecycle.older
+                     THEN COALESCE(timelock_operation.executed_block_timestamp, EXCLUDED.executed_block_timestamp)
+                     ELSE COALESCE(EXCLUDED.executed_block_timestamp, timelock_operation.executed_block_timestamp)
+                 END,
+                CASE WHEN lifecycle.older
+                     THEN COALESCE(timelock_operation.executed_transaction_hash, EXCLUDED.executed_transaction_hash)
+                     ELSE COALESCE(EXCLUDED.executed_transaction_hash, timelock_operation.executed_transaction_hash)
+                 END
+              FROM (SELECT GREATEST(timelock_operation.queued_block_number,
+                                    timelock_operation.cancelled_block_number,
+                                    timelock_operation.executed_block_number) AS stored,
+                           GREATEST(EXCLUDED.queued_block_number, EXCLUDED.cancelled_block_number,
+                                    EXCLUDED.executed_block_number) AS incoming) AS blocks
+              CROSS JOIN LATERAL (
+                  SELECT CASE WHEN blocks.incoming = blocks.stored
+                              THEN COALESCE((
+                                  SELECT max(hint.log_index)
+                                  FROM governance_parameter_checkpoint hint
+                                  WHERE hint.chain_id = timelock_operation.chain_id
+                                    AND hint.dao_code = timelock_operation.dao_code
+                                    AND hint.governor_address = timelock_operation.governor_address
+                                    AND hint.contract_address = timelock_operation.timelock_address
+                                    AND hint.parameter_name = 'timelock_operation_id'
+                                    AND hint.new_value = timelock_operation.operation_id
+                                    AND hint.block_number = blocks.stored
+                                    AND CASE hint.event_name
+                                        WHEN 'CallScheduled' THEN hint.transaction_hash = timelock_operation.queued_transaction_hash
+                                        WHEN 'Cancelled' THEN hint.transaction_hash = timelock_operation.cancelled_transaction_hash
+                                        WHEN 'CallExecuted' THEN hint.transaction_hash = timelock_operation.executed_transaction_hash
+                                        ELSE FALSE
+                                    END
+                              ), timelock_operation.log_index)
+                              ELSE timelock_operation.log_index
+                         END AS log_index
+              ) AS stored_order
+              CROSS JOIN LATERAL (
+                  SELECT timelock_operation.timelock_type = 'TimelockController'
+                         AND blocks.stored IS NOT NULL
+                         AND blocks.incoming IS NOT NULL AND (blocks.incoming, EXCLUDED.log_index)
+                                                          < (blocks.stored, stored_order.log_index) AS older,
+                         EXCLUDED.timelock_type = 'TimelockController'
+                         AND blocks.incoming IS NOT NULL
+                         AND (blocks.stored IS NULL OR (blocks.incoming, EXCLUDED.log_index)
+                                                       > (blocks.stored, stored_order.log_index)) AS newer
+              ) AS lifecycle
+             )",
     )
     .bind(&row.id)
     .bind(&row.contract_set_id)

@@ -11,6 +11,8 @@ use degov_datalens_indexer::{
 };
 use serde_json::json;
 use sha3::{Digest, Keccak256};
+#[path = "timelock_projection/reschedule.rs"]
+mod reschedule;
 
 #[test]
 fn test_project_timelock_scheduled_executed_and_cancelled_operations() {

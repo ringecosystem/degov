@@ -7,8 +7,8 @@ use crate::ChainReadFailureKind;
 
 const MAX_RPC_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
 const MAX_RPC_HTTP_ERROR_BYTES: usize = 64 * 1024;
-const MAX_ERROR_DEPTH: usize = 5;
-const MAX_ERROR_NODES: usize = 24;
+const MAX_ERROR_DEPTH: usize = 8;
+const MAX_ERROR_NODES: usize = 48;
 const MAX_ERROR_MESSAGE_BYTES: usize = 1024;
 
 #[derive(Debug, Error)]
@@ -209,130 +209,158 @@ impl JsonRpcError {
 }
 
 fn inspect_error(value: &Value, depth: usize, budget: &mut usize, evidence: &mut ErrorEvidence) {
-    if depth >= MAX_ERROR_DEPTH || *budget == 0 || !value.is_object() {
+    // Look for transient evidence throughout the payload before interpreting
+    // trusted error fields as evidence of a revert.
+    inspect_transient(value, depth, budget, evidence);
+    if !evidence.uncertain {
+        evidence.reverted = has_confirmed_revert(value);
+    }
+}
+
+fn inspect_transient(
+    value: &Value,
+    depth: usize,
+    budget: &mut usize,
+    evidence: &mut ErrorEvidence,
+) {
+    if depth >= MAX_ERROR_DEPTH || *budget == 0 {
         evidence.uncertain = true;
         return;
     }
     *budget -= 1;
 
+    match value {
+        Value::Object(object) => {
+            for (key, child) in object {
+                let code = child.as_i64().or_else(|| child.as_str()?.parse().ok());
+                evidence.uncertain |= match key.as_str() {
+                    "status" | "statusCode" | "httpStatus" => {
+                        matches!(code, Some(401 | 403 | 429 | 500..=599))
+                    }
+                    "code" | "normalizedCode" | "originalCode" => {
+                        matches!(
+                            code,
+                            Some(
+                                -32602..=-32600
+                                | -32005
+                                | -32002
+                                | -32001
+                                | 401
+                                | 403
+                                | 429
+                                | 500..=599,
+                            )
+                        ) || child.as_str().is_some_and(|code| {
+                            code.starts_with("ErrUpstreams")
+                                || matches!(
+                                    code,
+                                    "ErrEndpointMissingData"
+                                        | "ErrEndpointCapacityExceeded"
+                                        | "ErrEndpointRequestTimeout"
+                                        | "ErrEndpointServerSideException"
+                                        | "ErrEndpointUnauthorized"
+                                        | "ErrEndpointUnsupported"
+                                )
+                        })
+                    }
+                    // Aggregated upstream failures may disagree about execution.
+                    "errors" | "causes" | "upstreamErrors" => true,
+                    _ => false,
+                };
+                inspect_transient(child, depth + 1, budget, evidence);
+                if *budget == 0 {
+                    // A partially inspected payload cannot confirm a revert.
+                    evidence.uncertain = true;
+                    break;
+                }
+            }
+        }
+        Value::Array(values) => {
+            for child in values {
+                inspect_transient(child, depth + 1, budget, evidence);
+                if *budget == 0 {
+                    evidence.uncertain = true;
+                    break;
+                }
+            }
+        }
+        Value::String(message) => {
+            // Hex revert bytes do not carry gateway diagnostics.
+            if message
+                .strip_prefix("0x")
+                .is_some_and(|hex| hex.bytes().all(|byte| byte.is_ascii_hexdigit()))
+            {
+                return;
+            }
+            if message.len() > MAX_ERROR_MESSAGE_BYTES {
+                evidence.uncertain = true;
+            } else {
+                inspect_transient_message(&message.to_ascii_lowercase(), evidence);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn has_confirmed_revert(value: &Value) -> bool {
+    let details = value.get("details");
     let message = value
         .get("message")
         .and_then(Value::as_str)
         .unwrap_or_default();
-    if message.len() > MAX_ERROR_MESSAGE_BYTES {
-        evidence.uncertain = true;
-        return;
-    }
-    let message = message.trim().to_ascii_lowercase();
-    let code = value.get("code");
-    let details = value.get("details");
-    let mut node_reverted = false;
-    for code in [
-        code,
-        details.and_then(|details| details.get("normalizedCode")),
-        details.and_then(|details| details.get("originalCode")),
-    ]
-    .into_iter()
-    .flatten()
-    {
-        match code.as_i64() {
-            Some(3) => node_reverted = true,
-            Some(-32000) if explicit_revert(&message) => node_reverted = true,
-            Some(-32602..=-32600 | -32005 | -32002 | -32001 | 401 | 403 | 429 | 500..=599) => {
-                evidence.uncertain = true;
-            }
-            _ => {}
-        }
-    }
-    inspect_transient_message(&message, evidence);
-    if let Some(original_message) = details
+    let original_message = details
         .and_then(|details| details.get("originalMessage"))
         .and_then(Value::as_str)
-    {
-        if original_message.len() > MAX_ERROR_MESSAGE_BYTES {
-            evidence.uncertain = true;
-        } else {
-            inspect_transient_message(&original_message.to_ascii_lowercase(), evidence);
-        }
-    }
-    if code.and_then(Value::as_str).is_some_and(|code| {
-        code.starts_with("ErrUpstreams")
-            || matches!(
-                code,
-                "ErrEndpointMissingData"
-                    | "ErrEndpointCapacityExceeded"
-                    | "ErrEndpointRequestTimeout"
-                    | "ErrEndpointServerSideException"
-                    | "ErrEndpointUnauthorized"
-                    | "ErrEndpointUnsupported"
-            )
-    }) {
-        evidence.uncertain = true;
-    }
-
-    if details.is_some_and(|details| {
-        ["httpStatus", "statusCode"].iter().any(|key| {
-            matches!(
-                details.get(key).and_then(Value::as_i64),
-                Some(401 | 403 | 429 | 500..=599)
-            )
-        })
-    }) {
-        evidence.uncertain = true;
-    }
+        .unwrap_or(message);
+    let confirms = |code: Option<&Value>, message: &str| match code.and_then(Value::as_i64) {
+        Some(3) => true,
+        Some(-32000) => explicit_revert(message),
+        _ => false,
+    };
+    let confirmed_here = confirms(value.get("code"), message)
+        || confirms(
+            details.and_then(|details| details.get("normalizedCode")),
+            message,
+        )
+        || confirms(
+            details.and_then(|details| details.get("originalCode")),
+            original_message,
+        );
 
     let data = value.get("data");
     let nested_erpc_error = data.filter(|data| {
-        data.get("code")
-            .and_then(Value::as_str)
-            .is_some_and(|code| code.starts_with("ErrEndpoint") || code.starts_with("ErrUpstreams"))
+        data.get("code").and_then(Value::as_str) == Some("ErrEndpointExecutionException")
     });
-    let mut has_cause = nested_erpc_error.is_some();
-    if let Some(error) = nested_erpc_error {
-        inspect_error(error, depth + 1, budget, evidence);
-    }
-    for wrapper in [
+    let mut causes = [
         Some(value),
         data.filter(|_| nested_erpc_error.is_none()),
         details,
     ]
     .into_iter()
     .flatten()
-    {
-        // Aggregate failures contain opinions from multiple upstreams. A single
-        // nested revert is insufficient to identify their outcome.
-        if ["errors", "causes", "upstreamErrors"]
-            .iter()
-            .any(|key| wrapper.get(key).is_some())
-        {
-            evidence.uncertain = true;
-        }
-        for key in ["error", "cause"] {
-            if let Some(child) = wrapper.get(key).filter(|child| !child.is_null()) {
-                has_cause = true;
-                inspect_error(child, depth + 1, budget, evidence);
-            }
-        }
+    .flat_map(|wrapper| {
+        ["error", "cause"]
+            .into_iter()
+            .filter_map(|key| wrapper.get(key))
+    })
+    .chain(nested_erpc_error)
+    .filter(|child| !child.is_null())
+    .peekable();
+
+    // A wrapper can defer to its cause. All recognized causes must agree.
+    if causes.peek().is_some() {
+        causes.all(has_confirmed_revert)
+    } else {
+        confirmed_here
     }
-    // A wrapper can defer to its cause. An unclassified leaf can contradict
-    // other evidence in the envelope, so keep the whole response retryable.
-    evidence.reverted |= node_reverted;
-    evidence.uncertain |= !node_reverted && !has_cause;
 }
 
 fn explicit_revert(message: &str) -> bool {
-    [
-        "execution reverted",
-        "execution revert",
-        "reverted",
-        "revert",
-    ]
-    .iter()
-    .any(|prefix| {
-        message.strip_prefix(prefix).is_some_and(|tail| {
-            tail.is_empty() || tail.starts_with([':', '(']) || tail.starts_with(" (")
-        })
-    })
+    message
+        .trim()
+        .to_ascii_lowercase()
+        .strip_prefix("execution reverted")
+        .is_some_and(|tail| tail.is_empty() || tail.starts_with([':', '(', ' ']))
 }
 
 fn inspect_transient_message(message: &str, evidence: &mut ErrorEvidence) {
@@ -418,7 +446,6 @@ mod tests {
                 StatusCode::OK,
                 json!({"code": -32000, "message": "Execution reverted: custom error"}),
             ),
-            (StatusCode::OK, json!({"code": -32000, "message": "revert"})),
             (
                 StatusCode::OK,
                 json!({
@@ -515,6 +542,26 @@ mod tests {
                 rpc_error(StatusCode::OK, error).kind(true),
                 ChainReadFailureKind::Transport
             );
+        }
+    }
+
+    #[test]
+    fn rejects_nested_transient_evidence_and_unqualified_revert_messages() {
+        use crate::onchain::refresh::ReadError;
+        let revert = json!({"code": 3, "message": "execution reverted"});
+        for error in [
+            json!({"code": -32603, "message": "forwarding failed", "data": {"statusCode": 503, "error": revert}}),
+            json!({"code": 3, "data": {"code": -32000, "message": "missing trie node"}}),
+            json!({"code": 3, "data": {"details": [{"arbitrary": {"code": -32005}}]}}),
+            json!({"code": 3, "data": {"details": [{"arbitrary": {"httpStatus": "429"}}]}}),
+            json!({"code": 3, "data": {"details": [{"arbitrary": {"status": 502}}]}}),
+            json!({"code": 3, "data": {"upstream": ["header not found", "state not available"]}}),
+            json!({"code": -32000, "message": "revert"}),
+            json!({"code": -32000, "message": "revert: forwarder rejected request"}),
+        ] {
+            let failure = ReadError::rpc(rpc_error(StatusCode::OK, error.clone()), true);
+            assert_eq!(failure.kind, ChainReadFailureKind::Transport, "{error}");
+            assert!(failure.retryable, "{error}");
         }
     }
 

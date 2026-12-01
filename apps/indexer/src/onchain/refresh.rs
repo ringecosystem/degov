@@ -2487,6 +2487,37 @@ impl EvmRpcChainTool {
         for (call, result) in calls.into_iter().zip(results) {
             report.covered_read_indexes.push(call.read_index);
             if !result.success {
+                // Multicall's low-level success flag also covers out-of-gas.
+                // Confirm a safe Governor state failure with one direct call
+                // before letting it qualify for event-only projection.
+                if call.call_key.method == ChainReadMethod::State
+                    && call.call_key.block_mode == BlockReadMode::Safe
+                {
+                    report.executed_rpc_calls += 1;
+                    match self
+                        .eth_call(
+                            &call.call_key.contract_address,
+                            &call.call_data,
+                            BlockReadMode::Safe,
+                        )
+                        .and_then(|value| {
+                            decode_call_value(ChainReadMethod::State, &value)
+                                .map_err(ReadError::decode)
+                        }) {
+                        Ok(value) => report.results.push(ChainReadResult {
+                            read_index: call.read_index,
+                            key: call.read.key,
+                            value,
+                        }),
+                        Err(error) => report.failures.push(ReadFailure {
+                            read_index: call.read_index,
+                            message: error.message,
+                            kind: error.kind,
+                            retryable: error.retryable,
+                        }),
+                    }
+                    continue;
+                }
                 match self.execute_power_method_fallback(
                     call.read_index,
                     &call.read,
@@ -3132,14 +3163,14 @@ struct EvmRpcGroupExecutionReport {
     retries: usize,
 }
 
-struct ReadError {
-    kind: ChainReadFailureKind,
-    retryable: bool,
+pub(super) struct ReadError {
+    pub(super) kind: ChainReadFailureKind,
+    pub(super) retryable: bool,
     message: String,
 }
 
 impl ReadError {
-    fn rpc(error: RpcError, is_eth_call: bool) -> Self {
+    pub(super) fn rpc(error: RpcError, is_eth_call: bool) -> Self {
         let kind = error.kind(is_eth_call);
         Self {
             kind,

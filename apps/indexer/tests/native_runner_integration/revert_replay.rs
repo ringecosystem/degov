@@ -1,4 +1,7 @@
-use std::sync::{Arc, Mutex, Once};
+use std::sync::{
+    Arc, Mutex, Once,
+    atomic::{AtomicUsize, Ordering},
+};
 
 use axum::{Json, Router, http::StatusCode, routing::post};
 use degov_datalens_indexer::EvmRpcChainTool;
@@ -6,6 +9,9 @@ use ethabi::{ParamType, decode, ethereum_types::U256};
 use sha3::{Digest, Keccak256};
 
 use super::*;
+
+#[path = "timelock_reschedule.rs"]
+mod timelock_reschedule;
 
 const UNLOCK_FROM: i64 = 64_506_851;
 const UNLOCK_TO: i64 = 64_509_346;
@@ -198,24 +204,34 @@ async fn test_unlock_timelock_degradation_requires_a_lifecycle_event_for_the_sam
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn test_unlock_governor_revert_keeps_events_and_other_reads() {
-    for (name, faults, force_direct, expected_state, degraded) in [
+    for (name, fault, force_direct, failed_subcall, expected_state, degraded, direct_calls) in [
         (
             "direct-revert",
-            vec![(STATE, RpcFault::Revert)],
+            Some(RpcFault::Revert),
             true,
+            false,
             None,
+            2,
             2,
         ),
         (
             "subcall-revert",
-            vec![(STATE, RpcFault::Revert)],
+            Some(RpcFault::Revert),
             false,
+            true,
             None,
             2,
+            2,
         ),
-        ("healthy", vec![], false, Some("Queued"), 0),
+        ("subcall-recovery", None, false, true, Some("Queued"), 0, 2),
+        ("healthy", None, false, false, Some("Queued"), 0, 0),
     ] {
-        let rpc = ReplayRpc::start(faults, force_direct).await;
+        let rpc = ReplayRpc::start_with_failed_state_subcall(
+            fault.map(|fault| (STATE, fault)).into_iter().collect(),
+            force_direct,
+            failed_subcall,
+        )
+        .await;
         let (options, contexts) = unlock_replay_config(name);
         let store = CapturingStore::new(options.checkpoint_identity.clone(), UNLOCK_FROM);
         let mut runner = unlock_runner(
@@ -235,6 +251,7 @@ async fn test_unlock_governor_revert_keeps_events_and_other_reads() {
         assert_eq!(proposal.proposal_snapshot.as_deref(), Some("111"));
         assert_eq!(proposal.proposal_deadline.as_deref(), Some("222"));
         assert_eq!(proposal.current_state.as_deref(), expected_state);
+        assert_eq!(rpc.direct_state_calls.load(Ordering::Relaxed), direct_calls);
         assert_degraded_metric(&options, "governor_state", degraded).await;
     }
 }
@@ -262,6 +279,31 @@ async fn test_unlock_governor_replay_blocks_required_reads_and_outer_multicall_r
             &rpc,
         );
         assert_blocked_replay(&mut runner, kind);
+        assert_degraded_metric(&options, "governor_state", 0).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_unlock_governor_failed_subcall_requires_direct_revert_confirmation() {
+    for fault in [
+        RpcFault::Unavailable,
+        RpcFault::Timeout,
+        RpcFault::MissingTrie,
+        RpcFault::OutOfGas,
+    ] {
+        let rpc =
+            ReplayRpc::start_with_failed_state_subcall(vec![(STATE, fault)], false, true).await;
+        let (options, contexts) = unlock_replay_config(&format!("subcall-{fault:?}"));
+        let store = CapturingStore::new(options.checkpoint_identity.clone(), UNLOCK_FROM);
+        let mut runner = unlock_runner(
+            unlock_governor_rows(),
+            options.clone(),
+            contexts,
+            store,
+            &rpc,
+        );
+        assert_blocked_replay(&mut runner, "Transport");
+        assert_eq!(rpc.direct_state_calls.load(Ordering::Relaxed), 1);
         assert_degraded_metric(&options, "governor_state", 0).await;
     }
 }
@@ -550,24 +592,48 @@ enum RpcFault {
     MissingTrie,
     Timeout,
     BadAbi,
+    OutOfGas,
 }
 
 struct ReplayRpc {
     endpoint: String,
     timelock_calls: Arc<Mutex<Vec<String>>>,
+    direct_state_calls: Arc<AtomicUsize>,
     server: tokio::task::JoinHandle<()>,
 }
 
 impl ReplayRpc {
     async fn start(faults: Vec<(&'static str, RpcFault)>, force_direct: bool) -> Self {
+        Self::start_with_failed_state_subcall(faults, force_direct, false).await
+    }
+
+    async fn start_with_failed_state_subcall(
+        faults: Vec<(&'static str, RpcFault)>,
+        force_direct: bool,
+        failed_state_subcall: bool,
+    ) -> Self {
+        let direct_state_calls = Arc::new(AtomicUsize::new(0));
+        let state_calls = Arc::clone(&direct_state_calls);
         let timelock_calls = Arc::new(Mutex::new(Vec::new()));
         let requests = Arc::clone(&timelock_calls);
         let faults = Arc::new(faults);
         let app = Router::new().route(
             "/",
             post(move |Json(body): Json<Value>| {
-                let (requests, faults) = (Arc::clone(&requests), Arc::clone(&faults));
-                async move { replay_rpc_response(body, &requests, &faults, force_direct).await }
+                let requests = Arc::clone(&requests);
+                let state_calls = Arc::clone(&state_calls);
+                let faults = Arc::clone(&faults);
+                async move {
+                    replay_rpc_response(
+                        body,
+                        &requests,
+                        &state_calls,
+                        &faults,
+                        force_direct,
+                        failed_state_subcall,
+                    )
+                    .await
+                }
             }),
         );
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -576,6 +642,7 @@ impl ReplayRpc {
         Self {
             endpoint,
             timelock_calls,
+            direct_state_calls,
             server,
         }
     }
@@ -590,8 +657,10 @@ impl Drop for ReplayRpc {
 async fn replay_rpc_response(
     body: Value,
     timelock_calls: &Mutex<Vec<String>>,
+    state_calls: &AtomicUsize,
     faults: &[(&str, RpcFault)],
     force_direct: bool,
+    failed_state_subcall: bool,
 ) -> (StatusCode, Json<Value>) {
     if body["method"] == "eth_getBlockByNumber" {
         return rpc_result(json!({"timestamp": "0x6b200000"}));
@@ -631,7 +700,8 @@ async fn replay_rpc_response(
             if fault_for(data) == Some(RpcFault::OuterRevert) {
                 return rpc_error(StatusCode::OK, 3, "execution reverted");
             }
-            let success = fault_for(data) != Some(RpcFault::Revert);
+            let success = fault_for(data) != Some(RpcFault::Revert)
+                && !(failed_state_subcall && data.starts_with(&selector(STATE)));
             results.push(Token::Tuple(vec![
                 Token::Bool(success),
                 Token::Bytes(if success {
@@ -651,6 +721,11 @@ async fn replay_rpc_response(
         assert_eq!(body["params"][1], "safe");
         timelock_calls.lock().unwrap().push(data.to_owned());
     }
+    if bytes.starts_with(&selector(STATE)) {
+        assert_eq!(body["params"][0]["to"], UNLOCK_GOVERNOR);
+        assert_eq!(body["params"][1], "safe");
+        state_calls.fetch_add(1, Ordering::Relaxed);
+    }
     match fault_for(&bytes) {
         Some(RpcFault::Revert) => rpc_error(StatusCode::OK, 3, "execution reverted"),
         Some(RpcFault::Unavailable) => {
@@ -662,6 +737,7 @@ async fn replay_rpc_response(
             rpc_result(json!("0x"))
         }
         Some(RpcFault::BadAbi) => rpc_result(json!("0x01")),
+        Some(RpcFault::OutOfGas) => rpc_error(StatusCode::OK, -32000, "out of gas"),
         Some(RpcFault::OuterRevert) => panic!("expected outer Multicall"),
         None => rpc_result(json!(format!(
             "0x{}",
