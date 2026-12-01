@@ -213,7 +213,8 @@ impl JsonRpcError {
     fn from_payload(payload: &Value) -> Self {
         let mut budget = MAX_ERROR_NODES;
         let mut evidence = ErrorEvidence::default();
-        inspect_error(payload, 0, &mut budget, &mut evidence);
+        inspect_transient(payload, RevertPath::Error, 0, &mut budget, &mut evidence);
+        evidence.reverted = !evidence.uncertain && has_confirmed_revert(payload);
         Self {
             code: payload.get("code").cloned(),
             message: payload
@@ -226,18 +227,36 @@ impl JsonRpcError {
     }
 }
 
-fn inspect_error(value: &Value, depth: usize, budget: &mut usize, evidence: &mut ErrorEvidence) {
-    // Look for transient evidence throughout the payload before interpreting
-    // trusted error fields as evidence of a revert.
-    inspect_transient(value, false, depth, budget, evidence);
-    if !evidence.uncertain {
-        evidence.reverted = has_confirmed_revert(value);
+#[derive(Clone, Copy)]
+enum RevertPath {
+    Error,
+    Details,
+    DataWrapper,
+    Reason,
+    Unrecognized,
+}
+
+impl RevertPath {
+    fn child(self, key: &str, value: &Value) -> Self {
+        match (self, key) {
+            (Self::Error | Self::Details | Self::DataWrapper, "error" | "cause") => Self::Error,
+            (Self::Error, "details") => Self::Details,
+            (Self::Error, "data") if value["code"] == "ErrEndpointExecutionException" => {
+                Self::Error
+            }
+            (Self::Error, "data")
+                if value.get("error").is_some() || value.get("cause").is_some() =>
+            {
+                Self::DataWrapper
+            }
+            _ => Self::Unrecognized,
+        }
     }
 }
 
 fn inspect_transient(
     value: &Value,
-    confirmed_revert_reason: bool,
+    path: RevertPath,
     depth: usize,
     budget: &mut usize,
     evidence: &mut ErrorEvidence,
@@ -250,6 +269,7 @@ fn inspect_transient(
 
     match value {
         Value::Object(object) => {
+            let in_recognized_revert_path = matches!(path, RevertPath::Error | RevertPath::Details);
             for (key, child) in object {
                 // A gateway envelope can wrap a downstream execution error.
                 // All embedded numeric codes must agree with the revert.
@@ -262,41 +282,31 @@ fn inspect_transient(
                     evidence.uncertain = true;
                 }
                 let code = child.as_i64().or_else(|| child.as_str()?.parse().ok());
+                let transport_status = matches!(code, Some(401 | 403 | 429 | 500..=599));
                 evidence.uncertain |= match key.as_str() {
-                    "status" | "statusCode" | "httpStatus" => {
-                        matches!(code, Some(401 | 403 | 429 | 500..=599))
-                    }
+                    "status" | "statusCode" | "httpStatus" => transport_status,
                     "code" | "normalizedCode" | "originalCode" => {
-                        matches!(
-                            code,
-                            Some(
-                                -32602..=-32600
-                                | -32005
-                                | -32002
-                                | -32001
-                                | 401
-                                | 403
-                                | 429
-                                | 500..=599,
-                            )
-                        ) || child.as_str().is_some_and(|code| {
-                            code.starts_with("ErrUpstreams")
-                                || matches!(
-                                    code,
-                                    "ErrEndpointMissingData"
-                                        | "ErrEndpointCapacityExceeded"
-                                        | "ErrEndpointRequestTimeout"
-                                        | "ErrEndpointServerSideException"
-                                        | "ErrEndpointUnauthorized"
-                                        | "ErrEndpointUnsupported"
-                                )
-                        })
+                        transport_status
+                            || matches!(code, Some(-32602..=-32600 | -32005 | -32002 | -32001))
+                            || child.as_str().is_some_and(|code| {
+                                code.starts_with("ErrUpstreams")
+                                    || matches!(
+                                        code,
+                                        "ErrEndpointMissingData"
+                                            | "ErrEndpointCapacityExceeded"
+                                            | "ErrEndpointRequestTimeout"
+                                            | "ErrEndpointServerSideException"
+                                            | "ErrEndpointUnauthorized"
+                                            | "ErrEndpointUnsupported"
+                                    )
+                            })
                     }
                     // Aggregated upstream failures may disagree about execution.
                     "errors" | "causes" | "upstreamErrors" => true,
                     _ => false,
                 };
-                let confirmed_revert_reason = matches!(key.as_str(), "message" | "originalMessage")
+                let confirmed_revert_reason = in_recognized_revert_path
+                    && matches!(key.as_str(), "message" | "originalMessage")
                     && child.as_str().is_some_and(explicit_revert)
                     && ["code", "normalizedCode", "originalCode"]
                         .into_iter()
@@ -304,7 +314,12 @@ fn inspect_transient(
                             revert_message_field(value, code) == key
                                 && confirms_revert_code(value, code)
                         });
-                inspect_transient(child, confirmed_revert_reason, depth + 1, budget, evidence);
+                let child_path = if confirmed_revert_reason {
+                    RevertPath::Reason
+                } else {
+                    path.child(key, child)
+                };
+                inspect_transient(child, child_path, depth + 1, budget, evidence);
                 if *budget == 0 {
                     // A partially inspected payload cannot confirm a revert.
                     evidence.uncertain = true;
@@ -314,7 +329,7 @@ fn inspect_transient(
         }
         Value::Array(values) => {
             for child in values {
-                inspect_transient(child, false, depth + 1, budget, evidence);
+                inspect_transient(child, RevertPath::Unrecognized, depth + 1, budget, evidence);
                 if *budget == 0 {
                     evidence.uncertain = true;
                     break;
@@ -331,8 +346,11 @@ fn inspect_transient(
             }
             if message.len() > MAX_ERROR_MESSAGE_BYTES {
                 evidence.uncertain = true;
-            } else if !confirmed_revert_reason {
-                inspect_transient_message(message, evidence);
+            } else if !matches!(path, RevertPath::Reason)
+                && let Some(diagnostic) = transient_diagnostic(&message.to_ascii_lowercase())
+            {
+                evidence.uncertain = true;
+                evidence.diagnostic.get_or_insert(diagnostic);
             }
         }
         _ => {}
@@ -347,25 +365,20 @@ fn has_confirmed_revert(value: &Value) -> bool {
                 || confirms_revert_code(details, "originalCode")
         });
 
-    let data = value.get("data");
-    let nested_erpc_error = data.filter(|data| {
-        data.get("code").and_then(Value::as_str) == Some("ErrEndpointExecutionException")
-    });
-    let mut causes = [
-        Some(value),
-        data.filter(|_| nested_erpc_error.is_none()),
-        details,
-    ]
-    .into_iter()
-    .flatten()
-    .flat_map(|wrapper| {
-        ["error", "cause"]
-            .into_iter()
-            .filter_map(|key| wrapper.get(key))
-    })
-    .chain(nested_erpc_error)
-    .filter(|child| !child.is_null())
-    .peekable();
+    let mut causes = value
+        .as_object()
+        .into_iter()
+        .flatten()
+        .flat_map(|(key, child)| match RevertPath::Error.child(key, child) {
+            RevertPath::Error => [Some(child), None],
+            RevertPath::Details | RevertPath::DataWrapper => {
+                ["error", "cause"].map(|key| child.get(key))
+            }
+            _ => [None, None],
+        })
+        .flatten()
+        .filter(|child| !child.is_null())
+        .peekable();
 
     // A wrapper can defer to its cause. All recognized causes must agree.
     if causes.peek().is_some() {
@@ -406,13 +419,6 @@ fn explicit_revert(message: &str) -> bool {
         .to_ascii_lowercase()
         .strip_prefix("execution reverted")
         .is_some_and(|tail| tail.is_empty() || tail.starts_with(':'))
-}
-
-fn inspect_transient_message(message: &str, evidence: &mut ErrorEvidence) {
-    if let Some(diagnostic) = transient_diagnostic(&message.to_ascii_lowercase()) {
-        evidence.uncertain = true;
-        evidence.diagnostic.get_or_insert(diagnostic);
-    }
 }
 
 fn transient_diagnostic(message: &str) -> Option<&'static str> {
@@ -478,7 +484,7 @@ mod tests {
             "data": {"error": {
                 "code": "ErrEndpointExecutionException",
                 "details": {"normalizedCode": 3},
-                "cause": {"code": 3, "message": "execution reverted", "data": "0x"}
+                "cause": {"code": 3, "message": "execution reverted: missing state", "data": "0x"}
             }}
         });
         for (status, error) in [
@@ -608,6 +614,9 @@ mod tests {
             json!({"code": 3, "message": "execution reverted", "details": {"originalCode": -32000}}),
             json!({"code": 3, "message": "execution reverted", "details": {"normalizedCode": -32000}}),
             json!({"code": 3, "message": "execution reverted", "data": {"upstream": ["execution reverted status unknown: upstream timeout"]}}),
+            json!({"code": 3, "message": "execution reverted", "data": {"upstream": [{"code": 3, "message": "execution reverted: upstream timeout"}]}}),
+            json!({"code": 3, "message": "execution reverted", "data": {"upstream": {"cause": {"code": 3, "message": "execution reverted: upstream timeout"}}}}),
+            json!({"code": 3, "message": "execution reverted", "details": {"details": {"code": 3, "message": "execution reverted: upstream timeout"}}}),
             json!({"code": 3, "message": "execution reverted", "data": {"upstream": ["execution reverted: upstream timeout"]}}),
             json!({"code": 3, "message": "execution reverted", "data": {"message": "execution reverted: upstream timeout"}}),
             json!({"code": 3, "message": "execution reverted", "originalMessage": "execution reverted: upstream timeout"}),
