@@ -412,13 +412,7 @@ async fn upsert_timelock_operation(
               executed_block_number, executed_block_timestamp, executed_transaction_hash) = (
               SELECT CASE
                 WHEN lifecycle.older THEN timelock_operation.state
-                WHEN lifecycle.newer
-                     AND blocks.stored IS NOT NULL
-                     AND (timelock_operation.state = 'Cancelled' OR
-                          (timelock_operation.state = 'Ready' AND EXCLUDED.cancelled_block_number >= blocks.stored))
-                     AND EXCLUDED.state IN ('Waiting', 'Queued', 'Ready')
-                     AND EXCLUDED.queued_block_number = blocks.incoming
-                THEN EXCLUDED.state
+                WHEN lifecycle.newer THEN EXCLUDED.state
                  WHEN CASE EXCLUDED.state
                          WHEN 'Cancelled' THEN 4
                          WHEN 'Done' THEN 3
@@ -520,10 +514,12 @@ async fn upsert_timelock_operation(
               ) AS stored_order
               CROSS JOIN LATERAL (
                   SELECT timelock_operation.timelock_type = 'TimelockController'
+                         AND EXCLUDED.timelock_type = 'TimelockController'
                          AND blocks.stored IS NOT NULL
                          AND blocks.incoming IS NOT NULL AND (blocks.incoming, EXCLUDED.log_index)
                                                           < (blocks.stored, stored_order.log_index) AS older,
-                         EXCLUDED.timelock_type = 'TimelockController'
+                         timelock_operation.timelock_type = 'TimelockController'
+                         AND EXCLUDED.timelock_type = 'TimelockController'
                          AND blocks.incoming IS NOT NULL
                          AND (blocks.stored IS NULL OR (blocks.incoming, EXCLUDED.log_index)
                                                        > (blocks.stored, stored_order.log_index)) AS newer

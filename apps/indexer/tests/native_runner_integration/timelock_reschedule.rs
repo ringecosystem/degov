@@ -154,3 +154,232 @@ async fn assert_rescheduled(
     assert_eq!(checkpoint, queue_block);
     Ok(())
 }
+
+const CANCEL_HEIGHT: i64 = 10;
+const RESCHEDULE_HEIGHT: i64 = 11;
+const EXECUTION_HEIGHT: i64 = 12;
+
+struct LifecycleReplay {
+    name: &'static str,
+    chunks: &'static [(i64, Option<RpcFault>)],
+    expected_state: &'static str,
+}
+
+const LIFECYCLE_REPLAYS: &[LifecycleReplay] = &[
+    LifecycleReplay {
+        name: "reschedule-and-execute-reverted",
+        chunks: &[(EXECUTION_HEIGHT, Some(RpcFault::Revert))],
+        expected_state: "Done",
+    },
+    LifecycleReplay {
+        name: "reschedule-and-execute-observed",
+        chunks: &[(EXECUTION_HEIGHT, None)],
+        expected_state: "Done",
+    },
+    LifecycleReplay {
+        name: "reschedule-observes-done",
+        chunks: &[(RESCHEDULE_HEIGHT, None)],
+        expected_state: "Done",
+    },
+    LifecycleReplay {
+        name: "reschedule-observes-unset",
+        chunks: &[(RESCHEDULE_HEIGHT, Some(RpcFault::Unset))],
+        expected_state: "Queued",
+    },
+    LifecycleReplay {
+        name: "execute-in-later-chunk",
+        chunks: &[
+            (RESCHEDULE_HEIGHT, Some(RpcFault::Revert)),
+            (EXECUTION_HEIGHT, Some(RpcFault::Revert)),
+        ],
+        expected_state: "Done",
+    },
+    LifecycleReplay {
+        name: "execute-after-unset-observation",
+        chunks: &[
+            (RESCHEDULE_HEIGHT, Some(RpcFault::Unset)),
+            (EXECUTION_HEIGHT, Some(RpcFault::Revert)),
+        ],
+        expected_state: "Done",
+    },
+];
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_timelock_reschedule_and_execution_replay_in_memory() {
+    for case in LIFECYCLE_REPLAYS {
+        let (options, contexts) = lifecycle_config(case.name);
+        let store = CapturingStore::new(options.checkpoint_identity.clone(), CANCEL_HEIGHT);
+        let (mut store, height) = replay_lifecycle(case, &options, &contexts, store)
+            .await
+            .unwrap();
+        assert_eq!(
+            operation_state(&store),
+            case.expected_state,
+            "{}",
+            case.name
+        );
+        assert_eq!(store.checkpoint.processed_height, Some(height));
+
+        store.checkpoint.next_block = CANCEL_HEIGHT;
+        let store = replay_cancel(&options, &contexts, store, height)
+            .await
+            .unwrap();
+        assert_eq!(
+            operation_state(&store),
+            case.expected_state,
+            "{}",
+            case.name
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_timelock_reschedule_and_execution_replay_in_postgres()
+-> Result<(), Box<dyn std::error::Error>> {
+    let database_url = std::env::var("DEGOV_INDEXER_TEST_DATABASE_URL")?;
+    let pool = PgPoolOptions::new()
+        .max_connections(1)
+        .connect(&database_url)
+        .await?;
+    let schema = format!("timelock_execution_{}", std::process::id());
+    sqlx::query(&format!("CREATE SCHEMA {schema}"))
+        .execute(&pool)
+        .await?;
+    sqlx::query(&format!("SET search_path TO {schema}"))
+        .execute(&pool)
+        .await?;
+
+    let result = async {
+        apply_schema_migrations(&pool).await?;
+        for case in LIFECYCLE_REPLAYS {
+            let (options, contexts) = lifecycle_config(case.name);
+            let dao = &options.checkpoint_identity.dao_code;
+            let store = PostgresIndexerRunnerStore::new(pool.clone());
+            let (store, height) = replay_lifecycle(case, &options, &contexts, store).await?;
+            assert_execution_state(&pool, dao, case.expected_state, height).await?;
+
+            sqlx::query("UPDATE degov_indexer_checkpoint SET next_block = $1 WHERE dao_code = $2")
+                .bind(CANCEL_HEIGHT)
+                .bind(dao)
+                .execute(&pool)
+                .await?;
+            replay_cancel(&options, &contexts, store, height).await?;
+            assert_execution_state(&pool, dao, case.expected_state, height).await?;
+        }
+        Ok(())
+    }
+    .await;
+    sqlx::query(&format!("DROP SCHEMA {schema} CASCADE"))
+        .execute(&pool)
+        .await?;
+    result
+}
+
+fn lifecycle_config(name: &str) -> (IndexerRunnerOptions, IndexerRunnerContexts) {
+    let (mut options, contexts) = unlock_replay_config(name);
+    options.start_block = CANCEL_HEIGHT;
+    (options, contexts)
+}
+
+async fn replay_lifecycle<S: IndexerRunnerStore + Clone>(
+    case: &LifecycleReplay,
+    options: &IndexerRunnerOptions,
+    contexts: &IndexerRunnerContexts,
+    store: S,
+) -> Result<(S, i64), degov_datalens_indexer::runner::IndexerRunnerError> {
+    let mut store = replay_cancel(options, contexts, store, CANCEL_HEIGHT).await?;
+    let mut scheduled = call_scheduled_row();
+    scheduled["block_number"] = json!(RESCHEDULE_HEIGHT);
+    scheduled["address"] = json!(UNLOCK_TIMELOCK);
+    scheduled["topics"][1] = json!(UNLOCK_OPERATION);
+    let mut executed = call_executed_row();
+    executed["block_number"] = json!(EXECUTION_HEIGHT);
+    executed["address"] = json!(UNLOCK_TIMELOCK);
+    executed["topics"][1] = json!(UNLOCK_OPERATION);
+    let mut last_height = CANCEL_HEIGHT;
+    for &(height, fault) in case.chunks {
+        let rpc = ReplayRpc::start(
+            fault.map(|fault| (DONE, fault)).into_iter().collect(),
+            false,
+        )
+        .await;
+        let mut runner = unlock_runner(
+            vec![scheduled.clone(), executed.clone()],
+            options.clone(),
+            contexts.clone(),
+            store,
+            &rpc,
+        );
+        let report = tokio::task::block_in_place(|| runner.run_to_target(height))?;
+        assert_eq!(report.chunks_processed, 1, "{}", case.name);
+        store = runner.store().clone();
+        last_height = height;
+    }
+    Ok((store, last_height))
+}
+
+async fn replay_cancel<S: IndexerRunnerStore + Clone>(
+    options: &IndexerRunnerOptions,
+    contexts: &IndexerRunnerContexts,
+    store: S,
+    target: i64,
+) -> Result<S, degov_datalens_indexer::runner::IndexerRunnerError> {
+    let rpc = ReplayRpc::start(vec![(DONE, RpcFault::Revert)], false).await;
+    let topic = format!("0x{}", hex::encode(Keccak256::digest("Cancelled(bytes32)")));
+    let cancelled = raw_log(
+        CANCEL_HEIGHT as u64,
+        0,
+        5,
+        UNLOCK_TIMELOCK,
+        vec![&topic, UNLOCK_OPERATION],
+        vec![],
+    );
+    let mut runner = unlock_runner(
+        vec![cancelled],
+        options.clone(),
+        contexts.clone(),
+        store,
+        &rpc,
+    );
+    let report = tokio::task::block_in_place(|| runner.run_to_target(target))?;
+    assert_eq!(report.chunks_processed, 1);
+    Ok(runner.store().clone())
+}
+
+fn operation_state(store: &CapturingStore) -> &str {
+    let operations = store.timelock_repository.timelock_operations();
+    assert_eq!(operations.len(), 1);
+    &operations.values().next().unwrap().state
+}
+
+async fn assert_execution_state(
+    pool: &sqlx::PgPool,
+    dao: &str,
+    expected_state: &str,
+    height: i64,
+) -> Result<(), sqlx::Error> {
+    let operation: (String, i64, i64, Option<i64>) = sqlx::query_as(
+        "SELECT state, queued_block_number::BIGINT, cancelled_block_number::BIGINT,
+                executed_block_number::BIGINT
+         FROM timelock_operation WHERE dao_code = $1 AND operation_id = $2",
+    )
+    .bind(dao)
+    .bind(UNLOCK_OPERATION)
+    .fetch_one(pool)
+    .await?;
+    assert_eq!(operation.0, expected_state, "{dao}");
+    assert_eq!(operation.1, RESCHEDULE_HEIGHT);
+    assert_eq!(operation.2, CANCEL_HEIGHT);
+    assert_eq!(
+        operation.3,
+        (height == EXECUTION_HEIGHT).then_some(EXECUTION_HEIGHT)
+    );
+    let checkpoint: i64 = sqlx::query_scalar(
+        "SELECT processed_height::BIGINT FROM degov_indexer_checkpoint WHERE dao_code = $1",
+    )
+    .bind(dao)
+    .fetch_one(pool)
+    .await?;
+    assert_eq!(checkpoint, height);
+    Ok(())
+}

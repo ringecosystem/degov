@@ -2430,7 +2430,7 @@ impl EvmRpcChainTool {
                 }
             }
             Err(error) => {
-                let historical_error = should_try_latest_block_fallback_after_error(&error.message);
+                let historical_error = error.historical_state_unavailable;
                 if historical_error
                     && calls.iter().all(|call| {
                         should_try_latest_block_fallback_for_read(&call.read, call.call_key.method)
@@ -2727,7 +2727,7 @@ impl EvmRpcChainTool {
         let result = match self.eth_call(&call_key.contract_address, &data, call_key.block_mode) {
             Ok(result) => result,
             Err(error) => {
-                if should_try_latest_block_fallback_after_error(&error.message) {
+                if error.historical_state_unavailable {
                     match self.execute_latest_block_fallback(read_index, read, call_key.method) {
                         Ok((result, cache_hit)) => return Ok((result, cache_hit)),
                         Err(fallback_message) => {
@@ -2757,6 +2757,7 @@ impl EvmRpcChainTool {
                                 message: failure.message,
                                 kind: failure.kind,
                                 retryable: failure.retryable,
+                                historical_state_unavailable: false,
                             });
                         }
                         PowerMethodFallbackOutcome::NotApplicable => {}
@@ -2779,6 +2780,7 @@ impl EvmRpcChainTool {
                             message: failure.message,
                             kind: failure.kind,
                             retryable: failure.retryable,
+                            historical_state_unavailable: false,
                         });
                     }
                     PowerMethodFallbackOutcome::NotApplicable => {
@@ -3093,13 +3095,6 @@ fn fail_multicall_group(
     }
 }
 
-fn should_try_latest_block_fallback_after_error(message: &str) -> bool {
-    let message = message.to_ascii_lowercase();
-    (message.contains("historical state") && message.contains("not available"))
-        || message.contains("endpoint missing data")
-        || message.contains("remote endpoint does not have this data")
-}
-
 fn should_try_direct_fallback_after_multicall_error(message: &str) -> bool {
     let message = message.to_ascii_lowercase();
     message.contains("out of gas")
@@ -3167,6 +3162,7 @@ pub(super) struct ReadError {
     pub(super) kind: ChainReadFailureKind,
     pub(super) retryable: bool,
     message: String,
+    historical_state_unavailable: bool,
 }
 
 impl ReadError {
@@ -3179,6 +3175,7 @@ impl ReadError {
                 ChainReadFailureKind::Reverted | ChainReadFailureKind::Internal
             ),
             message: error.diagnostic(kind),
+            historical_state_unavailable: error.historical_state_unavailable(),
         }
     }
 
@@ -3187,6 +3184,7 @@ impl ReadError {
             kind: ChainReadFailureKind::Decode,
             retryable: true,
             message,
+            historical_state_unavailable: false,
         }
     }
 
@@ -3195,6 +3193,7 @@ impl ReadError {
             kind: ChainReadFailureKind::Internal,
             retryable: false,
             message,
+            historical_state_unavailable: false,
         }
     }
 }

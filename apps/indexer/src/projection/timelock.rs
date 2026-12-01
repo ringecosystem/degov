@@ -303,7 +303,12 @@ impl TimelockProjectionBatch {
             if result.key.method == ChainReadMethod::TimelockOperationState
                 && let Some(state) = chain_read_operation_state(&result.value)
             {
-                self.timelock_operations[index].state = state;
+                let operation = &mut self.timelock_operations[index];
+                // A zero observation at Safe can reflect a later cancellation
+                // outside this chunk. Keep the latest indexed lifecycle fact.
+                if state != "Unset" || operation.lifecycle_block().is_none() {
+                    operation.state = state;
+                }
             }
         }
     }
@@ -1199,37 +1204,19 @@ impl TimelockOperationWrite {
     fn merge(&mut self, next: &Self) {
         let block = self.lifecycle_block();
         let next_block = next.lifecycle_block();
-        let is_older = self.timelock_type == "TimelockController"
-            && block.is_some()
-            && next_block.is_some()
-            && (next_block, next.log_index) < (block, self.log_index);
-        let queued_block = next
-            .queued_block_number
-            .as_deref()
-            .and_then(|block| block.parse().ok());
-        let next_cancelled_block = next
-            .cancelled_block_number
-            .as_deref()
-            .and_then(|block| block.parse().ok());
-        let cancellation_observed = self.state == "Cancelled"
-            || (self.state == "Ready"
-                && next_cancelled_block.is_some()
-                && next_cancelled_block >= block);
-        let is_reschedule = self.timelock_type == "TimelockController"
+        let order = (self.timelock_type == "TimelockController"
             && next.timelock_type == "TimelockController"
-            && cancellation_observed
-            && block.is_some()
-            && queued_block.is_some()
-            && queued_block == next_block
-            && (next_block, next.log_index) > (block, self.log_index)
-            && matches!(next.state.as_str(), "Waiting" | "Queued" | "Ready");
+            && next_block.is_some())
+        .then(|| (next_block, next.log_index).cmp(&(block, self.log_index)));
+        let is_older = order.is_some_and(std::cmp::Ordering::is_lt);
+        let is_newer = order.is_some_and(std::cmp::Ordering::is_gt);
         if !is_older {
             if next_block.is_some() || block.is_none() {
                 self.contract_address = next.contract_address.clone();
                 self.log_index = next.log_index;
                 self.transaction_index = next.transaction_index;
             }
-            self.state = if is_reschedule {
+            self.state = if is_newer {
                 next.state.clone()
             } else {
                 merge_operation_state(&self.state, &next.state)

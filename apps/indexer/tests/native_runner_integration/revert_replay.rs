@@ -593,6 +593,7 @@ enum RpcFault {
     Timeout,
     BadAbi,
     OutOfGas,
+    Unset,
 }
 
 struct ReplayRpc {
@@ -738,6 +739,10 @@ async fn replay_rpc_response(
         }
         Some(RpcFault::BadAbi) => rpc_result(json!("0x01")),
         Some(RpcFault::OutOfGas) => rpc_error(StatusCode::OK, -32000, "out of gas"),
+        Some(RpcFault::Unset) => rpc_result(json!(format!(
+            "0x{}",
+            hex::encode(encode(&[Token::Bool(false)]))
+        ))),
         Some(RpcFault::OuterRevert) => panic!("expected outer Multicall"),
         None => rpc_result(json!(format!(
             "0x{}",
@@ -749,6 +754,11 @@ async fn replay_rpc_response(
 fn replay_read_value(data: &[u8]) -> Vec<u8> {
     let value = if data.starts_with(&selector(DONE)) {
         Token::Bool(true)
+    } else if ["isOperationReady(bytes32)", "isOperationPending(bytes32)"]
+        .iter()
+        .any(|signature| data.starts_with(&selector(signature)))
+    {
+        Token::Bool(false)
     } else if data.starts_with(&selector(SNAPSHOT)) {
         uint(111)
     } else if data.starts_with(&selector(DEADLINE)) {

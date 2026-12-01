@@ -88,6 +88,27 @@ impl RpcError {
         }
     }
 
+    pub(super) fn historical_state_unavailable(&self) -> bool {
+        let message = match self {
+            Self::Http {
+                status,
+                error: Some(error),
+            } if status.is_success() => error.message.as_deref(),
+            #[cfg(test)]
+            Self::Mock(message) => Some(message.as_str()),
+            _ => None,
+        };
+        message.is_some_and(|message| {
+            if message.len() > MAX_ERROR_MESSAGE_BYTES {
+                return false;
+            }
+            let message = message.to_ascii_lowercase();
+            (message.contains("historical state") && message.contains("not available"))
+                || message.contains("endpoint missing data")
+                || message.contains("remote endpoint does not have this data")
+        })
+    }
+
     // Only allowlisted diagnostics leave this boundary. Provider messages and data
     // can contain upstream credentials, request details, or arbitrary revert text.
     pub(super) fn diagnostic(&self, kind: ChainReadFailureKind) -> String {
@@ -231,6 +252,20 @@ fn inspect_transient(
 
     match value {
         Value::Object(object) => {
+            if let Some(code) = object.get("code").filter(|code| code.is_number()) {
+                let message = object
+                    .get("message")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                // Only the outer JSON-RPC envelope can carry a generic gateway
+                // code around a confirmed revert. Embedded numeric codes must
+                // confirm the execution outcome on their own.
+                if (depth > 0 || code.as_i64() == Some(-32000))
+                    && !confirms_revert_code(Some(code), message)
+                {
+                    evidence.uncertain = true;
+                }
+            }
             for (key, child) in object {
                 let code = child.as_i64().or_else(|| child.as_str()?.parse().ok());
                 evidence.uncertain |= match key.as_str() {
@@ -312,17 +347,12 @@ fn has_confirmed_revert(value: &Value) -> bool {
         .and_then(|details| details.get("originalMessage"))
         .and_then(Value::as_str)
         .unwrap_or(message);
-    let confirms = |code: Option<&Value>, message: &str| match code.and_then(Value::as_i64) {
-        Some(3) => true,
-        Some(-32000) => explicit_revert(message),
-        _ => false,
-    };
-    let confirmed_here = confirms(value.get("code"), message)
-        || confirms(
+    let confirmed_here = confirms_revert_code(value.get("code"), message)
+        || confirms_revert_code(
             details.and_then(|details| details.get("normalizedCode")),
             message,
         )
-        || confirms(
+        || confirms_revert_code(
             details.and_then(|details| details.get("originalCode")),
             original_message,
         );
@@ -355,6 +385,14 @@ fn has_confirmed_revert(value: &Value) -> bool {
     }
 }
 
+fn confirms_revert_code(code: Option<&Value>, message: &str) -> bool {
+    match code.and_then(Value::as_i64) {
+        Some(3) => true,
+        Some(-32000) => message.len() <= MAX_ERROR_MESSAGE_BYTES && explicit_revert(message),
+        _ => false,
+    }
+}
+
 fn explicit_revert(message: &str) -> bool {
     message
         .trim()
@@ -377,6 +415,10 @@ fn transient_diagnostic(message: &str) -> Option<&'static str> {
     [
         "missing trie node",
         "state not available",
+        "state is not available",
+        "state is not present",
+        "requested state",
+        "missing state",
         "state pruned",
         "pruned state",
         "header not found",
@@ -562,6 +604,31 @@ mod tests {
             let failure = ReadError::rpc(rpc_error(StatusCode::OK, error.clone()), true);
             assert_eq!(failure.kind, ChainReadFailureKind::Transport, "{error}");
             assert!(failure.retryable, "{error}");
+        }
+    }
+
+    #[test]
+    fn rejects_nested_non_revert_codes_and_archive_message_variants() {
+        use crate::onchain::refresh::ReadError;
+        for data in [
+            json!({"code": -32000, "message": "requested state is not present"}),
+            json!([{"container": {"code": -32000, "message": "request failed"}}]),
+            json!({"container": {"code": -32042, "message": "provider error"}}),
+            json!({"code": -32603, "cause": {"code": 3, "message": "execution reverted"}}),
+            json!({"message": "state is not available"}),
+            json!("state is not present"),
+            json!("requested state unavailable"),
+            json!("missing state"),
+        ] {
+            let error = rpc_error(
+                StatusCode::OK,
+                json!({
+                    "code": 3, "message": "execution reverted", "data": data
+                }),
+            );
+            let failure = ReadError::rpc(error, true);
+            assert_eq!(failure.kind, ChainReadFailureKind::Transport, "{data}");
+            assert!(failure.retryable, "{data}");
         }
     }
 
