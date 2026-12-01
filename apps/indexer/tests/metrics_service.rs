@@ -67,6 +67,7 @@ fn test_prometheus_renderer_emits_indexer_sync_and_onchain_backlog_gauges() {
             current_chunk_size: Some(10000),
             chunk_attempts_success_total: 2,
             chunk_attempts_failure_total: 1,
+            degraded_chain_reads: [("timelock_operation_state", 1)].into(),
             last_chain_pass_success_timestamp_seconds: Some(1_782_437_010.0),
             last_forward_advance_timestamp_seconds: Some(1_782_437_020.0),
             consecutive_failures: 0,

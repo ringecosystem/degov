@@ -303,7 +303,12 @@ impl TimelockProjectionBatch {
             if result.key.method == ChainReadMethod::TimelockOperationState
                 && let Some(state) = chain_read_operation_state(&result.value)
             {
-                self.timelock_operations[index].state = state;
+                let operation = &mut self.timelock_operations[index];
+                // A zero observation at Safe can reflect a later cancellation
+                // outside this chunk. Keep the latest indexed lifecycle fact.
+                if state != "Unset" || operation.lifecycle_block().is_none() {
+                    operation.state = state;
+                }
             }
         }
     }
@@ -649,11 +654,11 @@ pub fn project_timelock_events_with_proposal_links(
         event_order.push(input.log.id.clone());
         let common = common(context, &governor_address, &timelock_address, &input.log);
         if let Some(operation_id) = operation_id(&input.event) {
-            builder.add_timelock_operation_refresh(
-                operation_id,
-                input.log.block_number,
-                ChainReadReason::TimelockLifecycleRefresh,
-            );
+            let reason = match input.event {
+                DecodedTimelockEvent::CallSalt(_) => ChainReadReason::TimelockSaltRefresh,
+                _ => ChainReadReason::TimelockLifecycleRefresh,
+            };
+            builder.add_timelock_operation_refresh(operation_id, input.log.block_number, reason);
             operation_hints.insert(
                 format!("{}:hint:{}", input.log.id, input.event.event_name()),
                 operation_hint_write(&input.log.id, common.clone(), operation_id, &input.event),
@@ -1184,56 +1189,99 @@ fn operation_hint_write(
 }
 
 impl TimelockOperationWrite {
+    fn lifecycle_block(&self) -> Option<u64> {
+        [
+            self.queued_block_number.as_deref(),
+            self.cancelled_block_number.as_deref(),
+            self.executed_block_number.as_deref(),
+        ]
+        .into_iter()
+        .flatten()
+        .filter_map(|block| block.parse().ok())
+        .max()
+    }
+
     fn merge(&mut self, next: &Self) {
-        self.contract_address = next.contract_address.clone();
-        self.log_index = next.log_index;
-        self.transaction_index = next.transaction_index;
+        let block = self.lifecycle_block();
+        let next_block = next.lifecycle_block();
+        let order = (self.timelock_type == "TimelockController"
+            && next.timelock_type == "TimelockController"
+            && next_block.is_some())
+        .then(|| (next_block, next.log_index).cmp(&(block, self.log_index)));
+        let is_older = order.is_some_and(std::cmp::Ordering::is_lt);
+        let is_newer = order.is_some_and(std::cmp::Ordering::is_gt);
+        if !is_older {
+            if next_block.is_some() || block.is_none() {
+                self.contract_address = next.contract_address.clone();
+                self.log_index = next.log_index;
+                self.transaction_index = next.transaction_index;
+            }
+            self.state = if is_newer {
+                next.state.clone()
+            } else {
+                merge_operation_state(&self.state, &next.state)
+            };
+        }
         self.proposal_ref = next.proposal_ref.clone().or(self.proposal_ref.clone());
         self.proposal_id = next.proposal_id.clone().or(self.proposal_id.clone());
         self.predecessor = next.predecessor.clone().or(self.predecessor.clone());
         self.salt = next.salt.clone().or(self.salt.clone());
-        self.state = merge_operation_state(&self.state, &next.state);
         self.call_count = merge_sum(self.call_count, next.call_count);
         self.executed_call_count = merge_sum(self.executed_call_count, next.executed_call_count);
-        self.delay_seconds = next.delay_seconds.clone().or(self.delay_seconds.clone());
-        self.ready_at = next.ready_at.clone().or(self.ready_at.clone());
-        self.expires_at = next.expires_at.clone().or(self.expires_at.clone());
-        self.queued_block_number = next
-            .queued_block_number
-            .clone()
-            .or(self.queued_block_number.clone());
-        self.queued_block_timestamp = next
-            .queued_block_timestamp
-            .clone()
-            .or(self.queued_block_timestamp.clone());
-        self.queued_transaction_hash = next
-            .queued_transaction_hash
-            .clone()
-            .or(self.queued_transaction_hash.clone());
-        self.cancelled_block_number = next
-            .cancelled_block_number
-            .clone()
-            .or(self.cancelled_block_number.clone());
-        self.cancelled_block_timestamp = next
-            .cancelled_block_timestamp
-            .clone()
-            .or(self.cancelled_block_timestamp.clone());
-        self.cancelled_transaction_hash = next
-            .cancelled_transaction_hash
-            .clone()
-            .or(self.cancelled_transaction_hash.clone());
-        self.executed_block_number = next
-            .executed_block_number
-            .clone()
-            .or(self.executed_block_number.clone());
-        self.executed_block_timestamp = next
-            .executed_block_timestamp
-            .clone()
-            .or(self.executed_block_timestamp.clone());
-        self.executed_transaction_hash = next
-            .executed_transaction_hash
-            .clone()
-            .or(self.executed_transaction_hash.clone());
+        merge_lifecycle_field(&mut self.delay_seconds, &next.delay_seconds, is_older);
+        merge_lifecycle_field(&mut self.ready_at, &next.ready_at, is_older);
+        merge_lifecycle_field(&mut self.expires_at, &next.expires_at, is_older);
+        merge_lifecycle_field(
+            &mut self.queued_block_number,
+            &next.queued_block_number,
+            is_older,
+        );
+        merge_lifecycle_field(
+            &mut self.queued_block_timestamp,
+            &next.queued_block_timestamp,
+            is_older,
+        );
+        merge_lifecycle_field(
+            &mut self.queued_transaction_hash,
+            &next.queued_transaction_hash,
+            is_older,
+        );
+        merge_lifecycle_field(
+            &mut self.cancelled_block_number,
+            &next.cancelled_block_number,
+            is_older,
+        );
+        merge_lifecycle_field(
+            &mut self.cancelled_block_timestamp,
+            &next.cancelled_block_timestamp,
+            is_older,
+        );
+        merge_lifecycle_field(
+            &mut self.cancelled_transaction_hash,
+            &next.cancelled_transaction_hash,
+            is_older,
+        );
+        merge_lifecycle_field(
+            &mut self.executed_block_number,
+            &next.executed_block_number,
+            is_older,
+        );
+        merge_lifecycle_field(
+            &mut self.executed_block_timestamp,
+            &next.executed_block_timestamp,
+            is_older,
+        );
+        merge_lifecycle_field(
+            &mut self.executed_transaction_hash,
+            &next.executed_transaction_hash,
+            is_older,
+        );
+    }
+}
+
+fn merge_lifecycle_field(stored: &mut Option<String>, incoming: &Option<String>, older: bool) {
+    if incoming.is_some() && (!older || stored.is_none()) {
+        stored.clone_from(incoming);
     }
 }
 

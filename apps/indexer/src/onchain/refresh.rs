@@ -9,11 +9,12 @@ use std::{
 };
 
 use ethabi::{ParamType, Token, decode, encode, ethereum_types::U256};
-use serde::Deserialize;
 use serde_json::json;
 use sha3::{Digest, Keccak256};
 use sqlx::{PgPool, Postgres, QueryBuilder, Row, Transaction};
 use thiserror::Error;
+
+use super::rpc::{self, RpcError};
 
 use crate::{
     BatchReadPlanConfig, BlockReadMode, ChainContracts, ChainReadExecutionReport, ChainReadFailure,
@@ -1600,8 +1601,10 @@ where
 
         let mut values_by_key =
             BTreeMap::<(i32, String, String, ChainReadMethod, BlockReadMode), String>::new();
-        let mut failures_by_key =
-            BTreeMap::<(i32, String, String, ChainReadMethod, BlockReadMode), Vec<String>>::new();
+        let mut failures_by_key = BTreeMap::<
+            (i32, String, String, ChainReadMethod, BlockReadMode),
+            Vec<ChainReadFailure>,
+        >::new();
         let mut read_report = OnchainRefreshReadReport::default();
         for ((chain_id, governor_address, token_address), group_tasks) in groups {
             let mut builder = ChainReadPlanBuilder::new(
@@ -1666,7 +1669,7 @@ where
                         failure.key.block_mode,
                     ))
                     .or_default()
-                    .push(failure.message);
+                    .push(failure);
             }
             for failure in report.partial_failures.optional_failures {
                 log::warn!(
@@ -1718,8 +1721,9 @@ where
                 match values_by_key.get(&key).cloned() {
                     Some(value) => Some(value),
                     None => {
-                        if let Some(messages) = failures_by_key.get(&key) {
-                            task_failures.extend(messages.iter().cloned());
+                        if let Some(failures) = failures_by_key.get(&key) {
+                            task_failures
+                                .extend(failures.iter().map(|failure| failure.message.clone()));
                             None
                         } else {
                             return Err(OnchainRefreshReaderError::new(format!(
@@ -1755,11 +1759,17 @@ where
                 match values_by_key.get(&key).cloned() {
                     Some(value) => Some(value),
                     None => {
-                        if let Some(messages) = failures_by_key.get(&key) {
-                            if power.is_some() && is_reverted_balance_read_failure(messages) {
+                        if let Some(failures) = failures_by_key.get(&key) {
+                            if power.is_some()
+                                && failures.iter().all(|failure| {
+                                    failure.kind == ChainReadFailureKind::Reverted
+                                        && !failure.retryable
+                                })
+                            {
                                 None
                             } else {
-                                task_failures.extend(messages.iter().cloned());
+                                task_failures
+                                    .extend(failures.iter().map(|failure| failure.message.clone()));
                                 None
                             }
                         } else {
@@ -2011,14 +2021,38 @@ trait EvmRpcClient: Send + Sync {
         contract_address: &str,
         data: &str,
         block_mode: BlockReadMode,
-    ) -> Result<String, String>;
+    ) -> Result<String, RpcError>;
 
-    fn eth_get_block_timestamp(&self, block_number: &str) -> Result<u128, String>;
+    fn eth_get_block_timestamp(&self, block_number: &str) -> Result<u128, RpcError>;
 }
 
 struct ReqwestEvmRpcClient {
     rpc_url: String,
     client: reqwest::Client,
+}
+
+impl ReqwestEvmRpcClient {
+    fn request<T: serde::de::DeserializeOwned + Send + 'static>(
+        &self,
+        method: &'static str,
+        params: serde_json::Value,
+    ) -> Result<T, RpcError> {
+        let client = self.client.clone();
+        let rpc_url = self.rpc_url.clone();
+        thread::spawn(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .map_err(|_| RpcError::Worker)?;
+            runtime.block_on(rpc::request(
+                &client,
+                &rpc_url,
+                json!({"jsonrpc": "2.0", "id": 1, "method": method, "params": params}),
+            ))
+        })
+        .join()
+        .map_err(|_| RpcError::Worker)?
+    }
 }
 
 impl EvmRpcClient for ReqwestEvmRpcClient {
@@ -2027,116 +2061,26 @@ impl EvmRpcClient for ReqwestEvmRpcClient {
         contract_address: &str,
         data: &str,
         block_mode: BlockReadMode,
-    ) -> Result<String, String> {
-        let client = self.client.clone();
-        let rpc_url = self.rpc_url.clone();
-        let contract_address = contract_address.to_owned();
-        let data = data.to_owned();
-        thread::spawn(move || {
-            let runtime = tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-                .map_err(|error| error.to_string())?;
-            runtime.block_on(async move {
-                let body = json!({
-                    "jsonrpc": "2.0",
-                    "id": 1,
-                    "method": "eth_call",
-                    "params": [
-                        {
-                            "to": contract_address,
-                            "data": data,
-                        },
-                        block_tag(block_mode),
-                    ],
-                });
-                let response = client
-                    .post(&rpc_url)
-                    .json(&body)
-                    .send()
-                    .await
-                    .map_err(|error| error.to_string())?;
-
-                if !response.status().is_success() {
-                    return Err(format!(
-                        "RPC eth_call failed with HTTP {}",
-                        response.status()
-                    ));
-                }
-
-                let payload = response
-                    .json::<JsonRpcResponse>()
-                    .await
-                    .map_err(|error| error.to_string())?;
-                if let Some(error) = payload.error {
-                    return Err(error.message);
-                }
-
-                payload
-                    .result
-                    .ok_or_else(|| "RPC eth_call returned no result".to_owned())
-            })
-        })
-        .join()
-        .map_err(|_| "RPC eth_call worker thread panicked".to_owned())?
+    ) -> Result<String, RpcError> {
+        self.request(
+            "eth_call",
+            json!([{"to": contract_address, "data": data}, block_tag(block_mode)]),
+        )
     }
 
-    fn eth_get_block_timestamp(&self, block_number: &str) -> Result<u128, String> {
+    fn eth_get_block_timestamp(&self, block_number: &str) -> Result<u128, RpcError> {
         let block_number = block_number
             .parse::<u64>()
-            .map_err(|error| format!("parse block number {block_number}: {error}"))?;
-        let client = self.client.clone();
-        let rpc_url = self.rpc_url.clone();
-        thread::spawn(move || {
-            let runtime = tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-                .map_err(|error| error.to_string())?;
-            runtime.block_on(async move {
-                let body = json!({
-                    "jsonrpc": "2.0",
-                    "id": 1,
-                    "method": "eth_getBlockByNumber",
-                    "params": [
-                        format!("0x{block_number:x}"),
-                        false,
-                    ],
-                });
-                let response = client
-                    .post(&rpc_url)
-                    .json(&body)
-                    .send()
-                    .await
-                    .map_err(|error| error.to_string())?;
-
-                if !response.status().is_success() {
-                    return Err(format!(
-                        "RPC eth_getBlockByNumber failed with HTTP {}",
-                        response.status()
-                    ));
-                }
-
-                let payload = response
-                    .json::<JsonRpcBlockResponse>()
-                    .await
-                    .map_err(|error| error.to_string())?;
-                if let Some(error) = payload.error {
-                    return Err(error.message);
-                }
-
-                let block = payload
-                    .result
-                    .ok_or_else(|| "RPC eth_getBlockByNumber returned no result".to_owned())?;
-                let timestamp = block
-                    .timestamp
-                    .strip_prefix("0x")
-                    .ok_or_else(|| "block timestamp must be hex".to_owned())?;
-                u128::from_str_radix(timestamp, 16)
-                    .map_err(|error| format!("parse block timestamp: {error}"))
-            })
-        })
-        .join()
-        .map_err(|_| "RPC eth_getBlockByNumber worker thread panicked".to_owned())?
+            .map_err(|_| RpcError::Decode("invalid block number"))?;
+        let block: JsonRpcBlock = self.request(
+            "eth_getBlockByNumber",
+            json!([format!("0x{block_number:x}"), false]),
+        )?;
+        let timestamp = block
+            .timestamp
+            .strip_prefix("0x")
+            .ok_or(RpcError::Decode("block timestamp must be hex"))?;
+        u128::from_str_radix(timestamp, 16).map_err(|_| RpcError::Decode("invalid block timestamp"))
     }
 }
 
@@ -2367,12 +2311,12 @@ impl ChainTool for EvmRpcChainTool {
                     executed_rpc_calls += usize::from(!cache_hit);
                     results.push(result);
                 }
-                Err(message) => {
+                Err(error) => {
                     let failure = ChainReadFailure {
                         key: read.key.clone(),
-                        kind: ChainReadFailureKind::Transport,
-                        retryable: true,
-                        message,
+                        kind: error.kind,
+                        retryable: error.retryable,
+                        message: error.message,
                     };
                     match read.requirement {
                         ReadRequirement::Required => failures.required_failures.push(failure),
@@ -2477,30 +2421,32 @@ impl EvmRpcChainTool {
                     }
                     Err(message) => {
                         report.executed_rpc_calls = report.executed_rpc_calls.saturating_sub(1);
-                        self.execute_multicall_fallback(calls, &mut report, message);
+                        self.execute_multicall_fallback(
+                            calls,
+                            &mut report,
+                            ReadError::decode(message),
+                        );
                     }
                 }
             }
-            Err(message) => {
-                let latest_fallback_applicable = calls.iter().all(|call| {
-                    should_try_latest_block_fallback_for_read(&call.read, call.call_key.method)
-                });
-                if should_try_latest_block_fallback_after_error(&message)
-                    && latest_fallback_applicable
-                {
-                    if self
+            Err(error) => {
+                let historical_error = error.historical_state_unavailable;
+                if historical_error
+                    && calls.iter().all(|call| {
+                        should_try_latest_block_fallback_for_read(&call.read, call.call_key.method)
+                    })
+                    && self
                         .execute_latest_multicall_fallback(calls.clone(), &mut report)
                         .is_ok()
-                    {
-                        return report;
-                    }
-                    self.execute_multicall_fallback(calls, &mut report, message);
-                } else if should_try_latest_block_fallback_after_error(&message) {
-                    self.execute_multicall_fallback(calls, &mut report, message);
-                } else if should_try_direct_fallback_after_multicall_error(&message) {
-                    self.execute_multicall_fallback(calls, &mut report, message);
+                {
+                    return report;
+                }
+                if historical_error
+                    || should_try_direct_fallback_after_multicall_error(&error.message)
+                {
+                    self.execute_multicall_fallback(calls, &mut report, error);
                 } else {
-                    fail_multicall_group(calls, &mut report, message);
+                    fail_multicall_group(calls, &mut report, error);
                 }
             }
         }
@@ -2512,18 +2458,20 @@ impl EvmRpcChainTool {
         &self,
         calls: Vec<EvmMulticallRead>,
         report: &mut EvmRpcGroupExecutionReport,
-    ) -> Result<(), String> {
+    ) -> Result<(), ReadError> {
         if !calls
             .iter()
             .all(|call| should_try_latest_block_fallback_for_read(&call.read, call.call_key.method))
         {
-            return Err("latest multicall fallback is not applicable".to_owned());
+            return Err(ReadError::internal(
+                "latest multicall fallback is not applicable".to_owned(),
+            ));
         }
 
-        let call_data = encode_aggregate3_call_data(&calls)?;
+        let call_data = encode_aggregate3_call_data(&calls).map_err(ReadError::internal)?;
         let value = self.eth_call(MULTICALL3_ADDRESS, &call_data, BlockReadMode::Latest)?;
         report.executed_rpc_calls += 1;
-        let results = decode_aggregate3_results(&value, calls.len())?;
+        let results = decode_aggregate3_results(&value, calls.len()).map_err(ReadError::decode)?;
         self.apply_multicall_results(calls, results, report, true);
 
         Ok(())
@@ -2539,6 +2487,37 @@ impl EvmRpcChainTool {
         for (call, result) in calls.into_iter().zip(results) {
             report.covered_read_indexes.push(call.read_index);
             if !result.success {
+                // Multicall's low-level success flag also covers out-of-gas.
+                // Confirm a safe Governor state failure with one direct call
+                // before letting it qualify for event-only projection.
+                if call.call_key.method == ChainReadMethod::State
+                    && call.call_key.block_mode == BlockReadMode::Safe
+                {
+                    report.executed_rpc_calls += 1;
+                    match self
+                        .eth_call(
+                            &call.call_key.contract_address,
+                            &call.call_data,
+                            BlockReadMode::Safe,
+                        )
+                        .and_then(|value| {
+                            decode_call_value(ChainReadMethod::State, &value)
+                                .map_err(ReadError::decode)
+                        }) {
+                        Ok(value) => report.results.push(ChainReadResult {
+                            read_index: call.read_index,
+                            key: call.read.key,
+                            value,
+                        }),
+                        Err(error) => report.failures.push(ReadFailure {
+                            read_index: call.read_index,
+                            message: error.message,
+                            kind: error.kind,
+                            retryable: error.retryable,
+                        }),
+                    }
+                    continue;
+                }
                 match self.execute_power_method_fallback(
                     call.read_index,
                     &call.read,
@@ -2602,7 +2581,7 @@ impl EvmRpcChainTool {
                     read_index: call.read_index,
                     message,
                     kind: ChainReadFailureKind::Decode,
-                    retryable: false,
+                    retryable: true,
                 }),
             }
         }
@@ -2612,17 +2591,18 @@ impl EvmRpcChainTool {
         &self,
         calls: Vec<EvmMulticallRead>,
         report: &mut EvmRpcGroupExecutionReport,
-        multicall_error: String,
+        multicall_error: ReadError,
     ) {
         let retry_direct_fallback =
-            should_try_direct_fallback_after_multicall_error(&multicall_error);
+            should_try_direct_fallback_after_multicall_error(&multicall_error.message);
+        let multicall_message = &multicall_error.message;
         for call in calls {
             report.covered_read_indexes.push(call.read_index);
             if should_skip_optional_historical_direct_fallback(&call.read) {
                 report.failures.push(ReadFailure {
                     read_index: call.read_index,
-                    message: format!("multicall failed: {multicall_error}"),
-                    kind: ChainReadFailureKind::Transport,
+                    message: format!("multicall failed: {multicall_message}"),
+                    kind: multicall_error.kind,
                     retryable: true,
                 });
                 continue;
@@ -2649,11 +2629,11 @@ impl EvmRpcChainTool {
                     report.failures.push(ReadFailure {
                         read_index: call.read_index,
                         message: format!(
-                            "multicall failed: {multicall_error}; fallback failed: {}",
-                            outcome.message
+                            "multicall failed: {multicall_message}; fallback failed: {}",
+                            outcome.error.message
                         ),
-                        kind: ChainReadFailureKind::Transport,
-                        retryable: true,
+                        kind: outcome.error.kind,
+                        retryable: outcome.error.retryable,
                     });
                 }
             }
@@ -2675,8 +2655,8 @@ impl EvmRpcChainTool {
                     rpc_calls: usize::from(!cache_hit),
                     retries: 0,
                 })
-                .map_err(|message| DirectFallbackReadFailure {
-                    message,
+                .map_err(|error| DirectFallbackReadFailure {
+                    error,
                     rpc_calls: 0,
                     retries: 0,
                 });
@@ -2694,9 +2674,10 @@ impl EvmRpcChainTool {
                         retries: attempt,
                     });
                 }
-                Err(message) => {
-                    let should_retry = should_retry_multicall_direct_fallback_error(&message);
-                    last_error = Some(message);
+                Err(error) => {
+                    let should_retry = error.retryable
+                        && should_retry_multicall_direct_fallback_error(&error.message);
+                    last_error = Some(error);
                     failed_rpc_calls += 1;
                     if !should_retry || attempt + 1 >= MULTICALL_DIRECT_FALLBACK_MAX_ATTEMPTS {
                         break;
@@ -2706,7 +2687,8 @@ impl EvmRpcChainTool {
         }
 
         Err(DirectFallbackReadFailure {
-            message: last_error.unwrap_or_else(|| "direct fallback failed".to_owned()),
+            error: last_error
+                .unwrap_or_else(|| ReadError::internal("direct fallback failed".to_owned())),
             rpc_calls: failed_rpc_calls,
             retries: failed_rpc_calls.saturating_sub(1),
         })
@@ -2716,7 +2698,7 @@ impl EvmRpcChainTool {
         &self,
         read_index: usize,
         read: &crate::ChainReadRequest,
-    ) -> Result<(ChainReadResult, bool), String> {
+    ) -> Result<(ChainReadResult, bool), ReadError> {
         if read.key.method == ChainReadMethod::TimelockOperationState {
             return self
                 .execute_timelock_operation_state(read_index, read)
@@ -2740,24 +2722,25 @@ impl EvmRpcChainTool {
         }
 
         let call_key = self.current_power_call_key(&read.key);
-        let data = encode_call_data(call_key.method, &call_key.args)?;
+        let data =
+            encode_call_data(call_key.method, &call_key.args).map_err(ReadError::internal)?;
         let result = match self.eth_call(&call_key.contract_address, &data, call_key.block_mode) {
             Ok(result) => result,
-            Err(message) => {
-                if should_try_latest_block_fallback_after_error(&message) {
+            Err(error) => {
+                if error.historical_state_unavailable {
                     match self.execute_latest_block_fallback(read_index, read, call_key.method) {
                         Ok((result, cache_hit)) => return Ok((result, cache_hit)),
                         Err(fallback_message) => {
                             log::warn!(
                                 "latest block fallback failed after historical state read error read_method={:?} error={} fallback_error={}",
                                 call_key.method,
-                                message,
-                                fallback_message
+                                error.message,
+                                fallback_message.message
                             );
                         }
                     }
                 }
-                if should_try_power_method_fallback_after_direct_error(&message) {
+                if error.kind == ChainReadFailureKind::Reverted {
                     match self.execute_power_method_fallback(
                         read_index,
                         read,
@@ -2770,12 +2753,17 @@ impl EvmRpcChainTool {
                             return Ok((result, cache_hit));
                         }
                         PowerMethodFallbackOutcome::Failure { failure, .. } => {
-                            return Err(failure.message);
+                            return Err(ReadError {
+                                message: failure.message,
+                                kind: failure.kind,
+                                retryable: failure.retryable,
+                                historical_state_unavailable: false,
+                            });
                         }
                         PowerMethodFallbackOutcome::NotApplicable => {}
                     }
                 }
-                return Err(message);
+                return Err(error);
             }
         };
         let value = match decode_call_value(call_key.method, &result) {
@@ -2788,9 +2776,16 @@ impl EvmRpcChainTool {
                         return Ok((result, cache_hit));
                     }
                     PowerMethodFallbackOutcome::Failure { failure, .. } => {
-                        return Err(failure.message);
+                        return Err(ReadError {
+                            message: failure.message,
+                            kind: failure.kind,
+                            retryable: failure.retryable,
+                            historical_state_unavailable: false,
+                        });
                     }
-                    PowerMethodFallbackOutcome::NotApplicable => return Err(message),
+                    PowerMethodFallbackOutcome::NotApplicable => {
+                        return Err(ReadError::decode(message));
+                    }
                 }
             }
         };
@@ -2814,9 +2809,11 @@ impl EvmRpcChainTool {
         read_index: usize,
         read: &crate::ChainReadRequest,
         method: ChainReadMethod,
-    ) -> Result<(ChainReadResult, bool), String> {
+    ) -> Result<(ChainReadResult, bool), ReadError> {
         if !should_try_latest_block_fallback_for_read(read, method) {
-            return Err("latest block fallback is not applicable".to_owned());
+            return Err(ReadError::internal(
+                "latest block fallback is not applicable".to_owned(),
+            ));
         }
 
         let fallback_key = ChainReadKey {
@@ -2836,13 +2833,14 @@ impl EvmRpcChainTool {
             ));
         }
 
-        let data = encode_call_data(fallback_key.method, &fallback_key.args)?;
+        let data = encode_call_data(fallback_key.method, &fallback_key.args)
+            .map_err(ReadError::internal)?;
         let result = self.eth_call(
             &fallback_key.contract_address,
             &data,
             fallback_key.block_mode,
         )?;
-        let value = decode_call_value(fallback_key.method, &result)?;
+        let value = decode_call_value(fallback_key.method, &result).map_err(ReadError::decode)?;
         self.cache.insert(&fallback_key, value.clone());
         self.cache.insert(&read.key, value.clone());
         self.current_power_methods
@@ -2905,8 +2903,9 @@ impl EvmRpcChainTool {
         let result = loop {
             match self.eth_call(&read.key.contract_address, &data, read.key.block_mode) {
                 Ok(result) => break result,
-                Err(message) => {
-                    let should_retry = should_retry_multicall_direct_fallback_error(&message);
+                Err(error) => {
+                    let should_retry = error.retryable
+                        && should_retry_multicall_direct_fallback_error(&error.message);
                     failed_rpc_calls += 1;
                     if !retry_transport
                         || !should_retry
@@ -2917,10 +2916,10 @@ impl EvmRpcChainTool {
                                 read_index,
                                 format!(
                                     "alternate current power method eth_call failed: {}",
-                                    message
+                                    error.message
                                 ),
-                                ChainReadFailureKind::Transport,
-                                true,
+                                error.kind,
+                                error.retryable,
                             ),
                             rpc_calls: failed_rpc_calls,
                             retries: failed_rpc_calls.saturating_sub(1),
@@ -2939,7 +2938,7 @@ impl EvmRpcChainTool {
                         read_index,
                         format!("alternate current power method decode failed: {message}"),
                         ChainReadFailureKind::Decode,
-                        false,
+                        true,
                     ),
                     rpc_calls,
                     retries,
@@ -2967,13 +2966,14 @@ impl EvmRpcChainTool {
         &self,
         read_index: usize,
         read: &crate::ChainReadRequest,
-    ) -> Result<ChainReadResult, String> {
-        let block_number = read
-            .key
-            .args
-            .first()
-            .ok_or_else(|| "missing block number argument for BlockTimestamp".to_owned())?;
-        let timestamp_seconds = self.eth_get_block_timestamp(block_number)?;
+    ) -> Result<ChainReadResult, ReadError> {
+        let block_number = read.key.args.first().ok_or_else(|| {
+            ReadError::internal("missing block number argument for BlockTimestamp".to_owned())
+        })?;
+        let timestamp_seconds = self
+            .rpc_client
+            .eth_get_block_timestamp(block_number)
+            .map_err(|error| ReadError::rpc(error, false))?;
 
         Ok(ChainReadResult {
             read_index,
@@ -2981,7 +2981,7 @@ impl EvmRpcChainTool {
             value: ChainReadValue::Integer(
                 timestamp_seconds
                     .checked_mul(1_000)
-                    .ok_or_else(|| "block timestamp overflow".to_owned())?
+                    .ok_or_else(|| ReadError::decode("block timestamp overflow".to_owned()))?
                     .to_string(),
             ),
         })
@@ -3005,11 +3005,12 @@ impl EvmRpcChainTool {
         &self,
         read_index: usize,
         read: &crate::ChainReadRequest,
-    ) -> Result<ChainReadResult, String> {
-        let operation_id =
-            read.key.args.first().ok_or_else(|| {
-                "missing operation id argument for TimelockOperationState".to_owned()
-            })?;
+    ) -> Result<ChainReadResult, ReadError> {
+        let operation_id = read.key.args.first().ok_or_else(|| {
+            ReadError::internal(
+                "missing operation id argument for TimelockOperationState".to_owned(),
+            )
+        })?;
         let state = if self.eth_call_bool(
             &read.key.contract_address,
             "isOperationDone(bytes32)",
@@ -3048,10 +3049,14 @@ impl EvmRpcChainTool {
         signature: &str,
         operation_id: &str,
         block_mode: BlockReadMode,
-    ) -> Result<bool, String> {
-        let data = encode_function_call(signature, vec![bytes32_argument(operation_id)?])?;
+    ) -> Result<bool, ReadError> {
+        let data = encode_function_call(
+            signature,
+            vec![bytes32_argument(operation_id).map_err(ReadError::internal)?],
+        )
+        .map_err(ReadError::internal)?;
         let result = self.eth_call(contract_address, &data, block_mode)?;
-        decode_bool(&result)
+        decode_bool(&result).map_err(ReadError::decode)
     }
 
     fn eth_call(
@@ -3059,12 +3064,10 @@ impl EvmRpcChainTool {
         contract_address: &str,
         data: &str,
         block_mode: BlockReadMode,
-    ) -> Result<String, String> {
-        self.rpc_client.eth_call(contract_address, data, block_mode)
-    }
-
-    fn eth_get_block_timestamp(&self, block_number: &str) -> Result<u128, String> {
-        self.rpc_client.eth_get_block_timestamp(block_number)
+    ) -> Result<String, ReadError> {
+        self.rpc_client
+            .eth_call(contract_address, data, block_mode)
+            .map_err(|error| ReadError::rpc(error, true))
     }
 }
 
@@ -3076,29 +3079,20 @@ fn should_skip_optional_historical_direct_fallback(read: &crate::ChainReadReques
 fn fail_multicall_group(
     calls: Vec<EvmMulticallRead>,
     report: &mut EvmRpcGroupExecutionReport,
-    multicall_error: String,
+    multicall_error: ReadError,
 ) {
     for call in calls {
         report.covered_read_indexes.push(call.read_index);
         report.failures.push(ReadFailure {
             read_index: call.read_index,
-            message: format!("multicall failed: {multicall_error}"),
-            kind: ChainReadFailureKind::Transport,
+            message: format!("multicall failed: {}", multicall_error.message),
+            kind: match multicall_error.kind {
+                ChainReadFailureKind::Reverted => ChainReadFailureKind::Transport,
+                kind => kind,
+            },
             retryable: true,
         });
     }
-}
-
-fn should_try_power_method_fallback_after_direct_error(message: &str) -> bool {
-    let message = message.to_ascii_lowercase();
-    message.contains("execution reverted") || message.contains("revert")
-}
-
-fn should_try_latest_block_fallback_after_error(message: &str) -> bool {
-    let message = message.to_ascii_lowercase();
-    (message.contains("historical state") && message.contains("not available"))
-        || message.contains("endpoint missing data")
-        || message.contains("remote endpoint does not have this data")
 }
 
 fn should_try_direct_fallback_after_multicall_error(message: &str) -> bool {
@@ -3118,14 +3112,6 @@ fn should_retry_multicall_direct_fallback_error(message: &str) -> bool {
         || message.contains("transport")
         || message.contains("connection")
         || message.contains("http 5")
-}
-
-fn is_reverted_balance_read_failure(messages: &[String]) -> bool {
-    !messages.is_empty()
-        && messages.iter().all(|message| {
-            let message = message.to_ascii_lowercase();
-            message.contains("revert")
-        })
 }
 
 fn should_try_latest_block_fallback_for_read(
@@ -3172,6 +3158,46 @@ struct EvmRpcGroupExecutionReport {
     retries: usize,
 }
 
+pub(super) struct ReadError {
+    pub(super) kind: ChainReadFailureKind,
+    pub(super) retryable: bool,
+    message: String,
+    historical_state_unavailable: bool,
+}
+
+impl ReadError {
+    pub(super) fn rpc(error: RpcError, is_eth_call: bool) -> Self {
+        let kind = error.kind(is_eth_call);
+        Self {
+            kind,
+            retryable: !matches!(
+                kind,
+                ChainReadFailureKind::Reverted | ChainReadFailureKind::Internal
+            ),
+            message: error.diagnostic(kind),
+            historical_state_unavailable: error.historical_state_unavailable(),
+        }
+    }
+
+    fn decode(message: String) -> Self {
+        Self {
+            kind: ChainReadFailureKind::Decode,
+            retryable: true,
+            message,
+            historical_state_unavailable: false,
+        }
+    }
+
+    fn internal(message: String) -> Self {
+        Self {
+            kind: ChainReadFailureKind::Internal,
+            retryable: false,
+            message,
+            historical_state_unavailable: false,
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 struct ReadFailure {
     read_index: usize,
@@ -3188,7 +3214,7 @@ struct DirectFallbackReadOutcome {
 }
 
 struct DirectFallbackReadFailure {
-    message: String,
+    error: ReadError,
     rpc_calls: usize,
     retries: usize,
 }
@@ -4832,26 +4858,9 @@ fn decode_hex_result(value: &str) -> Result<Vec<u8>, String> {
     hex::decode(value).map_err(|error| error.to_string())
 }
 
-#[derive(Debug, Deserialize)]
-struct JsonRpcResponse {
-    result: Option<String>,
-    error: Option<JsonRpcError>,
-}
-
-#[derive(Debug, Deserialize)]
-struct JsonRpcBlockResponse {
-    result: Option<JsonRpcBlock>,
-    error: Option<JsonRpcError>,
-}
-
-#[derive(Debug, Deserialize)]
+#[derive(serde::Deserialize)]
 struct JsonRpcBlock {
     timestamp: String,
-}
-
-#[derive(Debug, Deserialize)]
-struct JsonRpcError {
-    message: String,
 }
 
 #[cfg(test)]
@@ -5420,7 +5429,7 @@ mod tests {
             _contract_address: &str,
             data: &str,
             _block_mode: BlockReadMode,
-        ) -> Result<String, String> {
+        ) -> Result<String, RpcError> {
             self.eth_call_count.fetch_add(1, Ordering::SeqCst);
             let calls = decode_aggregate3_call_data(data).expect("aggregate3 calldata decodes");
             let return_data = calls
@@ -5441,7 +5450,7 @@ mod tests {
             ))
         }
 
-        fn eth_get_block_timestamp(&self, _block_number: &str) -> Result<u128, String> {
+        fn eth_get_block_timestamp(&self, _block_number: &str) -> Result<u128, RpcError> {
             Ok(0)
         }
     }
@@ -5457,13 +5466,13 @@ mod tests {
             _contract_address: &str,
             data: &str,
             _block_mode: BlockReadMode,
-        ) -> Result<String, String> {
+        ) -> Result<String, RpcError> {
             let call_count = self.eth_call_count.fetch_add(1, Ordering::SeqCst);
             if data.starts_with(&format!(
                 "0x{}",
                 hex::encode(function_selector("aggregate3((address,bool,bytes)[])"))
             )) {
-                return Err("out of gas".to_owned());
+                return Err(RpcError::Mock("out of gas".to_owned()));
             }
 
             Ok(format!(
@@ -5472,7 +5481,7 @@ mod tests {
             ))
         }
 
-        fn eth_get_block_timestamp(&self, _block_number: &str) -> Result<u128, String> {
+        fn eth_get_block_timestamp(&self, _block_number: &str) -> Result<u128, RpcError> {
             Ok(0)
         }
     }
@@ -5489,18 +5498,18 @@ mod tests {
             _contract_address: &str,
             data: &str,
             _block_mode: BlockReadMode,
-        ) -> Result<String, String> {
+        ) -> Result<String, RpcError> {
             self.eth_call_count.fetch_add(1, Ordering::SeqCst);
             if data.starts_with(&format!(
                 "0x{}",
                 hex::encode(function_selector("aggregate3((address,bool,bytes)[])"))
             )) {
-                return Err("out of gas".to_owned());
+                return Err(RpcError::Mock("out of gas".to_owned()));
             }
 
             let direct_call_count = self.direct_call_count.fetch_add(1, Ordering::SeqCst);
             if direct_call_count == 0 {
-                return Err("transport unavailable".to_owned());
+                return Err(RpcError::Mock("transport unavailable".to_owned()));
             }
 
             Ok(format!(
@@ -5509,7 +5518,7 @@ mod tests {
             ))
         }
 
-        fn eth_get_block_timestamp(&self, _block_number: &str) -> Result<u128, String> {
+        fn eth_get_block_timestamp(&self, _block_number: &str) -> Result<u128, RpcError> {
             Ok(0)
         }
     }
@@ -5525,19 +5534,19 @@ mod tests {
             _contract_address: &str,
             data: &str,
             _block_mode: BlockReadMode,
-        ) -> Result<String, String> {
+        ) -> Result<String, RpcError> {
             self.eth_call_count.fetch_add(1, Ordering::SeqCst);
             if data.starts_with(&format!(
                 "0x{}",
                 hex::encode(function_selector("aggregate3((address,bool,bytes)[])"))
             )) {
-                return Err("out of gas".to_owned());
+                return Err(RpcError::Mock("out of gas".to_owned()));
             }
 
-            Err("execution reverted: 0x".to_owned())
+            Err(RpcError::Mock("execution reverted: 0x".to_owned()))
         }
 
-        fn eth_get_block_timestamp(&self, _block_number: &str) -> Result<u128, String> {
+        fn eth_get_block_timestamp(&self, _block_number: &str) -> Result<u128, RpcError> {
             Ok(0)
         }
     }
@@ -5553,19 +5562,21 @@ mod tests {
             _contract_address: &str,
             data: &str,
             _block_mode: BlockReadMode,
-        ) -> Result<String, String> {
+        ) -> Result<String, RpcError> {
             self.eth_call_count.fetch_add(1, Ordering::SeqCst);
             if data.starts_with(&format!(
                 "0x{}",
                 hex::encode(function_selector("aggregate3((address,bool,bytes)[])"))
             )) {
-                return Err("out of gas".to_owned());
+                return Err(RpcError::Mock("out of gas".to_owned()));
             }
 
-            Err("RPC eth_call failed with HTTP 429".to_owned())
+            Err(RpcError::Mock(
+                "RPC eth_call failed with HTTP 429".to_owned(),
+            ))
         }
 
-        fn eth_get_block_timestamp(&self, _block_number: &str) -> Result<u128, String> {
+        fn eth_get_block_timestamp(&self, _block_number: &str) -> Result<u128, RpcError> {
             Ok(0)
         }
     }
@@ -5581,13 +5592,13 @@ mod tests {
             _contract_address: &str,
             data: &str,
             _block_mode: BlockReadMode,
-        ) -> Result<String, String> {
+        ) -> Result<String, RpcError> {
             self.eth_call_count.fetch_add(1, Ordering::SeqCst);
             if data.starts_with(&format!(
                 "0x{}",
                 hex::encode(function_selector("aggregate3((address,bool,bytes)[])"))
             )) {
-                return Err("out of gas".to_owned());
+                return Err(RpcError::Mock("out of gas".to_owned()));
             }
 
             if data.starts_with(&format!(
@@ -5596,7 +5607,7 @@ mod tests {
                     ChainReadMethod::GetVotes
                 )))
             )) {
-                return Err("execution reverted: 0x".to_owned());
+                return Err(RpcError::Mock("execution reverted: 0x".to_owned()));
             }
 
             if data.starts_with(&format!(
@@ -5605,13 +5616,13 @@ mod tests {
                     ChainReadMethod::CurrentVotes
                 )))
             )) {
-                return Err("error sending request".to_owned());
+                return Err(RpcError::Mock("error sending request".to_owned()));
             }
 
-            Err("unexpected eth_call".to_owned())
+            Err(RpcError::Mock("unexpected eth_call".to_owned()))
         }
 
-        fn eth_get_block_timestamp(&self, _block_number: &str) -> Result<u128, String> {
+        fn eth_get_block_timestamp(&self, _block_number: &str) -> Result<u128, RpcError> {
             Ok(0)
         }
     }
@@ -5625,19 +5636,19 @@ mod tests {
             _contract_address: &str,
             data: &str,
             _block_mode: BlockReadMode,
-        ) -> Result<String, String> {
+        ) -> Result<String, RpcError> {
             if data.starts_with(&format!(
                 "0x{}",
                 hex::encode(function_selector("aggregate3((address,bool,bytes)[])"))
             )) {
-                return Err("out of gas".to_owned());
+                return Err(RpcError::Mock("out of gas".to_owned()));
             }
 
             if data.starts_with(&format!(
                 "0x{}",
                 hex::encode(function_selector("balanceOf(address)"))
             )) {
-                return Err("execution reverted: 0x".to_owned());
+                return Err(RpcError::Mock("execution reverted: 0x".to_owned()));
             }
 
             if data.starts_with(&format!(
@@ -5650,10 +5661,10 @@ mod tests {
                 ));
             }
 
-            Err("unexpected eth_call".to_owned())
+            Err(RpcError::Mock("unexpected eth_call".to_owned()))
         }
 
-        fn eth_get_block_timestamp(&self, _block_number: &str) -> Result<u128, String> {
+        fn eth_get_block_timestamp(&self, _block_number: &str) -> Result<u128, RpcError> {
             Ok(0)
         }
     }
@@ -5667,7 +5678,7 @@ mod tests {
             _contract_address: &str,
             data: &str,
             _block_mode: BlockReadMode,
-        ) -> Result<String, String> {
+        ) -> Result<String, RpcError> {
             let calls = decode_aggregate3_call_data(data).expect("aggregate3 calldata decodes");
             let decimals_selector = format!("0x{}", hex::encode(function_selector("decimals()")));
             let return_data = calls
@@ -5690,7 +5701,7 @@ mod tests {
             ))
         }
 
-        fn eth_get_block_timestamp(&self, _block_number: &str) -> Result<u128, String> {
+        fn eth_get_block_timestamp(&self, _block_number: &str) -> Result<u128, RpcError> {
             Ok(0)
         }
     }
@@ -5704,12 +5715,12 @@ mod tests {
             _contract_address: &str,
             data: &str,
             _block_mode: BlockReadMode,
-        ) -> Result<String, String> {
+        ) -> Result<String, RpcError> {
             if !data.starts_with(&format!(
                 "0x{}",
                 hex::encode(function_selector("aggregate3((address,bool,bytes)[])"))
             )) {
-                return Err("fallback unavailable".to_owned());
+                return Err(RpcError::Mock("fallback unavailable".to_owned()));
             }
             let calls = decode_aggregate3_call_data(data).expect("aggregate3 calldata decodes");
             let return_data = calls
@@ -5733,7 +5744,7 @@ mod tests {
             ))
         }
 
-        fn eth_get_block_timestamp(&self, _block_number: &str) -> Result<u128, String> {
+        fn eth_get_block_timestamp(&self, _block_number: &str) -> Result<u128, RpcError> {
             Ok(0)
         }
     }
@@ -5750,7 +5761,7 @@ mod tests {
             _contract_address: &str,
             data: &str,
             _block_mode: BlockReadMode,
-        ) -> Result<String, String> {
+        ) -> Result<String, RpcError> {
             self.eth_call_count.fetch_add(1, Ordering::SeqCst);
             if data.starts_with(&format!(
                 "0x{}",
@@ -5776,7 +5787,7 @@ mod tests {
             )) {
                 let fallback_call_count = self.fallback_call_count.fetch_add(1, Ordering::SeqCst);
                 if fallback_call_count == 0 {
-                    return Err("error sending request".to_owned());
+                    return Err(RpcError::Mock("error sending request".to_owned()));
                 }
                 return Ok(format!(
                     "0x{}",
@@ -5784,10 +5795,10 @@ mod tests {
                 ));
             }
 
-            Err("unexpected eth_call".to_owned())
+            Err(RpcError::Mock("unexpected eth_call".to_owned()))
         }
 
-        fn eth_get_block_timestamp(&self, _block_number: &str) -> Result<u128, String> {
+        fn eth_get_block_timestamp(&self, _block_number: &str) -> Result<u128, RpcError> {
             Ok(0)
         }
     }
@@ -5803,12 +5814,12 @@ mod tests {
             _contract_address: &str,
             _data: &str,
             _block_mode: BlockReadMode,
-        ) -> Result<String, String> {
+        ) -> Result<String, RpcError> {
             self.eth_call_count.fetch_add(1, Ordering::SeqCst);
-            Err("transport unavailable".to_owned())
+            Err(RpcError::Mock("transport unavailable".to_owned()))
         }
 
-        fn eth_get_block_timestamp(&self, _block_number: &str) -> Result<u128, String> {
+        fn eth_get_block_timestamp(&self, _block_number: &str) -> Result<u128, RpcError> {
             Ok(0)
         }
     }
@@ -5826,7 +5837,7 @@ mod tests {
             _contract_address: &str,
             data: &str,
             _block_mode: BlockReadMode,
-        ) -> Result<String, String> {
+        ) -> Result<String, RpcError> {
             self.eth_call_count.fetch_add(1, Ordering::SeqCst);
             if data.starts_with(&format!(
                 "0x{}",
@@ -5872,10 +5883,10 @@ mod tests {
                 ));
             }
 
-            Err("unexpected eth_call".to_owned())
+            Err(RpcError::Mock("unexpected eth_call".to_owned()))
         }
 
-        fn eth_get_block_timestamp(&self, _block_number: &str) -> Result<u128, String> {
+        fn eth_get_block_timestamp(&self, _block_number: &str) -> Result<u128, RpcError> {
             Ok(0)
         }
     }
@@ -5894,7 +5905,7 @@ mod tests {
             _contract_address: &str,
             data: &str,
             _block_mode: BlockReadMode,
-        ) -> Result<String, String> {
+        ) -> Result<String, RpcError> {
             self.eth_call_count.fetch_add(1, Ordering::SeqCst);
             if data.starts_with(&format!(
                 "0x{}",
@@ -5910,7 +5921,7 @@ mod tests {
                 )))
             );
             if data.starts_with(&primary_selector) {
-                return Err(self.primary_error.to_owned());
+                return Err(RpcError::Mock(self.primary_error.to_owned()));
             }
 
             let fallback_selector = format!(
@@ -5926,10 +5937,10 @@ mod tests {
                 ));
             }
 
-            Err("unexpected eth_call".to_owned())
+            Err(RpcError::Mock("unexpected eth_call".to_owned()))
         }
 
-        fn eth_get_block_timestamp(&self, _block_number: &str) -> Result<u128, String> {
+        fn eth_get_block_timestamp(&self, _block_number: &str) -> Result<u128, RpcError> {
             Ok(0)
         }
     }
@@ -5946,7 +5957,7 @@ mod tests {
             _contract_address: &str,
             data: &str,
             block_mode: BlockReadMode,
-        ) -> Result<String, String> {
+        ) -> Result<String, RpcError> {
             self.block_modes
                 .lock()
                 .expect("block mode lock")
@@ -5956,7 +5967,9 @@ mod tests {
                 hex::encode(function_selector("aggregate3((address,bool,bytes)[])"))
             )) {
                 return match block_mode {
-                    BlockReadMode::AtBlock(_) => Err(self.at_block_error.to_owned()),
+                    BlockReadMode::AtBlock(_) => {
+                        Err(RpcError::Mock(self.at_block_error.to_owned()))
+                    }
                     BlockReadMode::Latest => Ok(format!(
                         "0x{}",
                         hex::encode(encode(&[Token::Array(vec![Token::Tuple(vec![
@@ -5964,21 +5977,21 @@ mod tests {
                             Token::Bytes(encode(&[Token::Uint(U256::from(777))])),
                         ])])]))
                     )),
-                    _ => Err("unexpected block mode".to_owned()),
+                    _ => Err(RpcError::Mock("unexpected block mode".to_owned())),
                 };
             }
 
             match block_mode {
-                BlockReadMode::AtBlock(_) => Err(self.at_block_error.to_owned()),
+                BlockReadMode::AtBlock(_) => Err(RpcError::Mock(self.at_block_error.to_owned())),
                 BlockReadMode::Latest => Ok(format!(
                     "0x{}",
                     hex::encode(encode(&[Token::Uint(U256::from(777))]))
                 )),
-                _ => Err("unexpected block mode".to_owned()),
+                _ => Err(RpcError::Mock("unexpected block mode".to_owned())),
             }
         }
 
-        fn eth_get_block_timestamp(&self, _block_number: &str) -> Result<u128, String> {
+        fn eth_get_block_timestamp(&self, _block_number: &str) -> Result<u128, RpcError> {
             Ok(0)
         }
     }
@@ -5995,7 +6008,7 @@ mod tests {
             _contract_address: &str,
             data: &str,
             block_mode: BlockReadMode,
-        ) -> Result<String, String> {
+        ) -> Result<String, RpcError> {
             self.block_modes
                 .lock()
                 .expect("block mode lock")
@@ -6007,10 +6020,10 @@ mod tests {
                     return self
                         .at_block_result
                         .clone()
-                        .map_err(std::string::ToString::to_string);
+                        .map_err(|message| RpcError::Mock(message.to_owned()));
                 }
                 BlockReadMode::Latest => {}
-                _ => return Err("unexpected block mode".to_owned()),
+                _ => return Err(RpcError::Mock("unexpected block mode".to_owned())),
             }
 
             let return_data = calls
@@ -6030,7 +6043,7 @@ mod tests {
             ))
         }
 
-        fn eth_get_block_timestamp(&self, _block_number: &str) -> Result<u128, String> {
+        fn eth_get_block_timestamp(&self, _block_number: &str) -> Result<u128, RpcError> {
             Ok(0)
         }
     }

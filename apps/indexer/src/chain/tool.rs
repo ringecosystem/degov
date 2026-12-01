@@ -68,6 +68,7 @@ pub enum ChainReadReason {
     ProposalSnapshotPower,
     ProposalLifecycleRefresh,
     TimelockLifecycleRefresh,
+    TimelockSaltRefresh,
     OptionalEnrichment,
 }
 
@@ -121,6 +122,28 @@ pub struct ChainReadPlan {
     pub reads: Vec<ChainReadRequest>,
     pub execution: ChainReadExecutionPlan,
     pub metrics: ChainReadMetrics,
+}
+
+impl ChainReadPlan {
+    pub(crate) fn can_degrade_event_state_revert(&self, failure: &ChainReadFailure) -> bool {
+        if failure.key.block_mode != BlockReadMode::Safe
+            || failure.kind != ChainReadFailureKind::Reverted
+            || failure.retryable
+        {
+            return false;
+        }
+        let reason = match failure.key.method {
+            ChainReadMethod::TimelockOperationState => ChainReadReason::TimelockLifecycleRefresh,
+            ChainReadMethod::State => ChainReadReason::ProposalLifecycleRefresh,
+            _ => return false,
+        };
+        self.reads.iter().any(|read| {
+            read.key == failure.key
+                && read.requirement == ReadRequirement::Required
+                && read.metadata.reasons.contains(&reason)
+                && !read.activity_blocks.is_empty()
+        })
+    }
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]

@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use crate::{
     BatchReadPlanConfig, ChainContracts, ChainReadExecutionReport, ChainReadMethod, ChainReadPlan,
@@ -164,6 +164,31 @@ impl ProposalProjectionBatch {
             }
         }
         apply_block_timestamps(&mut self.proposals, &block_timestamps);
+    }
+    pub(crate) fn clear_unobserved_state(&mut self, degraded_reads: &[crate::ChainReadFailure]) {
+        let proposals = degraded_reads
+            .iter()
+            .filter_map(|failure| {
+                let key = &failure.key;
+                let [proposal_id] = key.args.as_slice() else {
+                    return None;
+                };
+                (key.method == ChainReadMethod::State).then_some((
+                    key.chain_id,
+                    key.contract_address.as_str(),
+                    proposal_id.as_str(),
+                ))
+            })
+            .collect::<BTreeSet<_>>();
+        for proposal in &mut self.proposals {
+            if proposals.contains(&(
+                proposal.chain_id,
+                proposal.governor_address.as_str(),
+                proposal.proposal_id.as_str(),
+            )) {
+                proposal.current_state = None;
+            }
+        }
     }
 }
 

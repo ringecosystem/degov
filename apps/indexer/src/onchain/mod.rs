@@ -1,4 +1,5 @@
 pub mod refresh;
+mod rpc;
 
 pub use refresh::{
     ChainToolOnchainRefreshReader, EvmRpcChainTool, OnchainRefreshReadValue, OnchainRefreshReader,

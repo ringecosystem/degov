@@ -20,6 +20,9 @@ use degov_datalens_indexer::{
 use ethabi::{Token, encode};
 use serde_json::{Value, json};
 
+#[path = "native_runner_integration/revert_replay.rs"]
+mod revert_replay;
+
 #[test]
 fn test_native_runner_decodes_raw_logs_projects_all_domains_and_replay_is_idempotent() {
     let mut runner = native_runner(scripted_pages(), CapturingStore::new(identity(), 1));
