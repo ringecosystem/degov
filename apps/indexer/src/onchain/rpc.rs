@@ -99,9 +99,6 @@ impl RpcError {
             _ => None,
         };
         message.is_some_and(|message| {
-            if message.len() > MAX_ERROR_MESSAGE_BYTES {
-                return false;
-            }
             let message = message.to_ascii_lowercase();
             (message.contains("historical state") && message.contains("not available"))
                 || message.contains("endpoint missing data")
@@ -232,7 +229,7 @@ impl JsonRpcError {
 fn inspect_error(value: &Value, depth: usize, budget: &mut usize, evidence: &mut ErrorEvidence) {
     // Look for transient evidence throughout the payload before interpreting
     // trusted error fields as evidence of a revert.
-    inspect_transient(value, depth, budget, evidence);
+    inspect_transient(value, None, depth, budget, evidence);
     if !evidence.uncertain {
         evidence.reverted = has_confirmed_revert(value);
     }
@@ -240,6 +237,7 @@ fn inspect_error(value: &Value, depth: usize, budget: &mut usize, evidence: &mut
 
 fn inspect_transient(
     value: &Value,
+    parent_message: Option<&str>,
     depth: usize,
     budget: &mut usize,
     evidence: &mut ErrorEvidence,
@@ -252,21 +250,30 @@ fn inspect_transient(
 
     match value {
         Value::Object(object) => {
-            if let Some(code) = object.get("code").filter(|code| code.is_number()) {
-                let message = object
-                    .get("message")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default();
-                // Only the outer JSON-RPC envelope can carry a generic gateway
-                // code around a confirmed revert. Embedded numeric codes must
-                // confirm the execution outcome on their own.
-                if (depth > 0 || code.as_i64() == Some(-32000))
-                    && !confirms_revert_code(Some(code), message)
+            let message = object
+                .get("message")
+                .and_then(Value::as_str)
+                .or(parent_message)
+                .unwrap_or_default();
+            let original_message = object
+                .get("originalMessage")
+                .and_then(Value::as_str)
+                .unwrap_or(message);
+            for (key, child) in object {
+                // A gateway envelope can wrap a downstream execution error.
+                // All embedded numeric codes must agree with the revert.
+                let message_for_code = match key.as_str() {
+                    "code" if depth > 0 || child.as_i64() == Some(-32000) => Some(message),
+                    "normalizedCode" => Some(message),
+                    "originalCode" => Some(original_message),
+                    _ => None,
+                };
+                if child.is_number()
+                    && message_for_code
+                        .is_some_and(|message| !confirms_revert_code(Some(child), message))
                 {
                     evidence.uncertain = true;
                 }
-            }
-            for (key, child) in object {
                 let code = child.as_i64().or_else(|| child.as_str()?.parse().ok());
                 evidence.uncertain |= match key.as_str() {
                     "status" | "statusCode" | "httpStatus" => {
@@ -302,7 +309,8 @@ fn inspect_transient(
                     "errors" | "causes" | "upstreamErrors" => true,
                     _ => false,
                 };
-                inspect_transient(child, depth + 1, budget, evidence);
+                let details_message = (key == "details").then_some(message);
+                inspect_transient(child, details_message, depth + 1, budget, evidence);
                 if *budget == 0 {
                     // A partially inspected payload cannot confirm a revert.
                     evidence.uncertain = true;
@@ -312,7 +320,7 @@ fn inspect_transient(
         }
         Value::Array(values) => {
             for child in values {
-                inspect_transient(child, depth + 1, budget, evidence);
+                inspect_transient(child, None, depth + 1, budget, evidence);
                 if *budget == 0 {
                     evidence.uncertain = true;
                     break;
@@ -330,7 +338,7 @@ fn inspect_transient(
             if message.len() > MAX_ERROR_MESSAGE_BYTES {
                 evidence.uncertain = true;
             } else {
-                inspect_transient_message(&message.to_ascii_lowercase(), evidence);
+                inspect_transient_message(message, evidence);
             }
         }
         _ => {}
@@ -343,14 +351,18 @@ fn has_confirmed_revert(value: &Value) -> bool {
         .get("message")
         .and_then(Value::as_str)
         .unwrap_or_default();
+    let details_message = details
+        .and_then(|details| details.get("message"))
+        .and_then(Value::as_str)
+        .unwrap_or(message);
     let original_message = details
         .and_then(|details| details.get("originalMessage"))
         .and_then(Value::as_str)
-        .unwrap_or(message);
+        .unwrap_or(details_message);
     let confirmed_here = confirms_revert_code(value.get("code"), message)
         || confirms_revert_code(
             details.and_then(|details| details.get("normalizedCode")),
-            message,
+            details_message,
         )
         || confirms_revert_code(
             details.and_then(|details| details.get("originalCode")),
@@ -402,7 +414,10 @@ fn explicit_revert(message: &str) -> bool {
 }
 
 fn inspect_transient_message(message: &str, evidence: &mut ErrorEvidence) {
-    if let Some(diagnostic) = transient_diagnostic(message) {
+    // The text after the execution-reverted prefix may be a contract's reason.
+    if !explicit_revert(message)
+        && let Some(diagnostic) = transient_diagnostic(&message.to_ascii_lowercase())
+    {
         evidence.uncertain = true;
         evidence.diagnostic.get_or_insert(diagnostic);
     }
@@ -534,7 +549,6 @@ mod tests {
             "state not available",
             "state pruned",
             "unknown block",
-            "execution reverted: header not found",
             "cannot determine whether the execution reverted",
         ] {
             assert_eq!(
@@ -630,6 +644,95 @@ mod tests {
             assert_eq!(failure.kind, ChainReadFailureKind::Transport, "{data}");
             assert!(failure.retryable, "{data}");
         }
+    }
+
+    #[test]
+    fn checks_all_numeric_codes_in_erpc_execution_details() {
+        use crate::onchain::refresh::ReadError;
+
+        for (error_details, expected) in [
+            (
+                json!({"normalizedCode": 3, "originalCode": -32042, "originalMessage": "provider error"}),
+                ChainReadFailureKind::Transport,
+            ),
+            (
+                json!({"normalizedCode": -32042, "originalCode": 3}),
+                ChainReadFailureKind::Transport,
+            ),
+            (
+                json!({"code": -32042, "normalizedCode": 3}),
+                ChainReadFailureKind::Transport,
+            ),
+            (
+                json!({"normalizedCode": 3, "originalCode": -32000, "originalMessage": "execution reverted: missing state"}),
+                ChainReadFailureKind::Reverted,
+            ),
+            (
+                json!({"normalizedCode": 3, "originalCode": -32000, "message": "Execution Reverted: missing state"}),
+                ChainReadFailureKind::Reverted,
+            ),
+        ] {
+            let error = rpc_error(
+                StatusCode::OK,
+                json!({
+                    "code": -32603,
+                    "data": {"code": "ErrEndpointExecutionException", "details": error_details},
+                }),
+            );
+            let failure = ReadError::rpc(error, true);
+            assert_eq!(failure.kind, expected, "{error_details}");
+            assert_eq!(
+                failure.retryable,
+                expected != ChainReadFailureKind::Reverted
+            );
+        }
+    }
+
+    #[test]
+    fn keeps_explicit_revert_reasons_separate_from_nested_gateway_failures() {
+        use crate::onchain::refresh::ReadError;
+
+        for code in [3, -32000] {
+            for message in [
+                "execution reverted: missing state",
+                "Execution Reverted: header not found",
+            ] {
+                let error = rpc_error(StatusCode::OK, json!({"code": code, "message": message}));
+                let failure = ReadError::rpc(error, true);
+                assert_eq!(
+                    failure.kind,
+                    ChainReadFailureKind::Reverted,
+                    "{code}: {message}"
+                );
+                assert!(!failure.retryable);
+            }
+        }
+
+        let error = rpc_error(
+            StatusCode::OK,
+            json!({
+                "code": 3,
+                "message": "execution reverted: missing state",
+                "data": {"code": -32000, "message": "requested state is not present"}
+            }),
+        );
+        let failure = ReadError::rpc(error, true);
+        assert_eq!(failure.kind, ChainReadFailureKind::Transport);
+        assert!(failure.retryable);
+    }
+
+    #[test]
+    fn preserves_historical_fallback_for_long_rpc_messages() {
+        let trailing_detail = "private provider detail ".repeat(MAX_ERROR_MESSAGE_BYTES);
+        let message = format!("endpoint missing data: missing trie node {trailing_detail}");
+        let error = rpc_error(StatusCode::OK, json!({"code": -32000, "message": message}));
+        assert_eq!(error.kind(true), ChainReadFailureKind::Transport);
+        assert!(error.historical_state_unavailable());
+        assert!(
+            !error
+                .diagnostic(error.kind(true))
+                .contains("private provider detail")
+        );
     }
 
     #[test]
