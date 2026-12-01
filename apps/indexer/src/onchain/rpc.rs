@@ -229,7 +229,7 @@ impl JsonRpcError {
 fn inspect_error(value: &Value, depth: usize, budget: &mut usize, evidence: &mut ErrorEvidence) {
     // Look for transient evidence throughout the payload before interpreting
     // trusted error fields as evidence of a revert.
-    inspect_transient(value, None, depth, budget, evidence);
+    inspect_transient(value, false, depth, budget, evidence);
     if !evidence.uncertain {
         evidence.reverted = has_confirmed_revert(value);
     }
@@ -237,7 +237,7 @@ fn inspect_error(value: &Value, depth: usize, budget: &mut usize, evidence: &mut
 
 fn inspect_transient(
     value: &Value,
-    parent_message: Option<&str>,
+    confirmed_revert_reason: bool,
     depth: usize,
     budget: &mut usize,
     evidence: &mut ErrorEvidence,
@@ -250,28 +250,15 @@ fn inspect_transient(
 
     match value {
         Value::Object(object) => {
-            let message = object
-                .get("message")
-                .and_then(Value::as_str)
-                .or(parent_message)
-                .unwrap_or_default();
-            let original_message = object
-                .get("originalMessage")
-                .and_then(Value::as_str)
-                .unwrap_or(message);
             for (key, child) in object {
                 // A gateway envelope can wrap a downstream execution error.
                 // All embedded numeric codes must agree with the revert.
-                let message_for_code = match key.as_str() {
-                    "code" if depth > 0 || child.as_i64() == Some(-32000) => Some(message),
-                    "normalizedCode" => Some(message),
-                    "originalCode" => Some(original_message),
-                    _ => None,
+                let check_code = match key.as_str() {
+                    "code" => depth > 0 || child.as_i64() == Some(-32000),
+                    "normalizedCode" | "originalCode" => true,
+                    _ => false,
                 };
-                if child.is_number()
-                    && message_for_code
-                        .is_some_and(|message| !confirms_revert_code(Some(child), message))
-                {
+                if child.is_number() && check_code && !confirms_revert_code(value, key) {
                     evidence.uncertain = true;
                 }
                 let code = child.as_i64().or_else(|| child.as_str()?.parse().ok());
@@ -309,8 +296,15 @@ fn inspect_transient(
                     "errors" | "causes" | "upstreamErrors" => true,
                     _ => false,
                 };
-                let details_message = (key == "details").then_some(message);
-                inspect_transient(child, details_message, depth + 1, budget, evidence);
+                let confirmed_revert_reason = matches!(key.as_str(), "message" | "originalMessage")
+                    && child.as_str().is_some_and(explicit_revert)
+                    && ["code", "normalizedCode", "originalCode"]
+                        .into_iter()
+                        .any(|code| {
+                            revert_message_field(value, code) == key
+                                && confirms_revert_code(value, code)
+                        });
+                inspect_transient(child, confirmed_revert_reason, depth + 1, budget, evidence);
                 if *budget == 0 {
                     // A partially inspected payload cannot confirm a revert.
                     evidence.uncertain = true;
@@ -320,7 +314,7 @@ fn inspect_transient(
         }
         Value::Array(values) => {
             for child in values {
-                inspect_transient(child, None, depth + 1, budget, evidence);
+                inspect_transient(child, false, depth + 1, budget, evidence);
                 if *budget == 0 {
                     evidence.uncertain = true;
                     break;
@@ -337,7 +331,7 @@ fn inspect_transient(
             }
             if message.len() > MAX_ERROR_MESSAGE_BYTES {
                 evidence.uncertain = true;
-            } else {
+            } else if !confirmed_revert_reason {
                 inspect_transient_message(message, evidence);
             }
         }
@@ -347,27 +341,11 @@ fn inspect_transient(
 
 fn has_confirmed_revert(value: &Value) -> bool {
     let details = value.get("details");
-    let message = value
-        .get("message")
-        .and_then(Value::as_str)
-        .unwrap_or_default();
-    let details_message = details
-        .and_then(|details| details.get("message"))
-        .and_then(Value::as_str)
-        .unwrap_or(message);
-    let original_message = details
-        .and_then(|details| details.get("originalMessage"))
-        .and_then(Value::as_str)
-        .unwrap_or(details_message);
-    let confirmed_here = confirms_revert_code(value.get("code"), message)
-        || confirms_revert_code(
-            details.and_then(|details| details.get("normalizedCode")),
-            details_message,
-        )
-        || confirms_revert_code(
-            details.and_then(|details| details.get("originalCode")),
-            original_message,
-        );
+    let confirmed_here = confirms_revert_code(value, "code")
+        || details.is_some_and(|details| {
+            confirms_revert_code(details, "normalizedCode")
+                || confirms_revert_code(details, "originalCode")
+        });
 
     let data = value.get("data");
     let nested_erpc_error = data.filter(|data| {
@@ -397,27 +375,41 @@ fn has_confirmed_revert(value: &Value) -> bool {
     }
 }
 
-fn confirms_revert_code(code: Option<&Value>, message: &str) -> bool {
-    match code.and_then(Value::as_i64) {
+fn revert_message_field(value: &Value, code_field: &str) -> &'static str {
+    if code_field == "originalCode"
+        && value
+            .get("originalMessage")
+            .and_then(Value::as_str)
+            .is_some()
+    {
+        "originalMessage"
+    } else {
+        "message"
+    }
+}
+
+fn confirms_revert_code(value: &Value, code_field: &str) -> bool {
+    match value.get(code_field).and_then(Value::as_i64) {
         Some(3) => true,
-        Some(-32000) => message.len() <= MAX_ERROR_MESSAGE_BYTES && explicit_revert(message),
+        Some(-32000) => value
+            .get(revert_message_field(value, code_field))
+            .and_then(Value::as_str)
+            .is_some_and(|message| {
+                message.len() <= MAX_ERROR_MESSAGE_BYTES && explicit_revert(message)
+            }),
         _ => false,
     }
 }
 
 fn explicit_revert(message: &str) -> bool {
     message
-        .trim()
         .to_ascii_lowercase()
         .strip_prefix("execution reverted")
-        .is_some_and(|tail| tail.is_empty() || tail.starts_with([':', '(', ' ']))
+        .is_some_and(|tail| tail.is_empty() || tail.starts_with(':'))
 }
 
 fn inspect_transient_message(message: &str, evidence: &mut ErrorEvidence) {
-    // The text after the execution-reverted prefix may be a contract's reason.
-    if !explicit_revert(message)
-        && let Some(diagnostic) = transient_diagnostic(&message.to_ascii_lowercase())
-    {
+    if let Some(diagnostic) = transient_diagnostic(&message.to_ascii_lowercase()) {
         evidence.uncertain = true;
         evidence.diagnostic.get_or_insert(diagnostic);
     }
@@ -612,6 +604,15 @@ mod tests {
             json!({"code": 3, "data": {"details": [{"arbitrary": {"httpStatus": "429"}}]}}),
             json!({"code": 3, "data": {"details": [{"arbitrary": {"status": 502}}]}}),
             json!({"code": 3, "data": {"upstream": ["header not found", "state not available"]}}),
+            json!({"code": 3, "message": "execution reverted", "details": {"code": -32000}}),
+            json!({"code": 3, "message": "execution reverted", "details": {"originalCode": -32000}}),
+            json!({"code": 3, "message": "execution reverted", "details": {"normalizedCode": -32000}}),
+            json!({"code": 3, "message": "execution reverted", "data": {"upstream": ["execution reverted status unknown: upstream timeout"]}}),
+            json!({"code": 3, "message": "execution reverted", "data": {"upstream": ["execution reverted: upstream timeout"]}}),
+            json!({"code": 3, "message": "execution reverted", "data": {"message": "execution reverted: upstream timeout"}}),
+            json!({"code": 3, "message": "execution reverted", "originalMessage": "execution reverted: upstream timeout"}),
+            json!({"code": 3, "message": "execution reverted status unknown: upstream timeout"}),
+            json!({"code": -32000, "message": "execution reverted reason unknown"}),
             json!({"code": -32000, "message": "revert"}),
             json!({"code": -32000, "message": "revert: forwarder rejected request"}),
         ] {
