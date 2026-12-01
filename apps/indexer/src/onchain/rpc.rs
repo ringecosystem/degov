@@ -1,0 +1,563 @@
+use reqwest::{Client, StatusCode};
+use serde::de::DeserializeOwned;
+use serde_json::Value;
+use thiserror::Error;
+
+use crate::ChainReadFailureKind;
+
+const MAX_RPC_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
+const MAX_RPC_HTTP_ERROR_BYTES: usize = 64 * 1024;
+const MAX_ERROR_DEPTH: usize = 5;
+const MAX_ERROR_NODES: usize = 24;
+const MAX_ERROR_MESSAGE_BYTES: usize = 1024;
+
+#[derive(Debug, Error)]
+pub(super) enum RpcError {
+    #[error("RPC request timed out")]
+    Timeout {
+        status: Option<StatusCode>,
+        #[source]
+        source: reqwest::Error,
+    },
+    #[error("RPC transport error sending request")]
+    Transport {
+        status: Option<StatusCode>,
+        #[source]
+        source: reqwest::Error,
+    },
+    #[error("RPC failed with HTTP {status}")]
+    Http {
+        status: StatusCode,
+        error: Option<Box<JsonRpcError>>,
+    },
+    #[error("RPC response could not be decoded: {0}")]
+    Decode(&'static str),
+    #[error("RPC worker failed")]
+    Worker,
+    #[cfg(test)]
+    #[error("{0}")]
+    Mock(String),
+}
+
+#[derive(Debug)]
+pub(super) struct JsonRpcError {
+    code: Option<Value>,
+    message: Option<String>,
+    data: Option<Value>,
+    evidence: ErrorEvidence,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct ErrorEvidence {
+    reverted: bool,
+    uncertain: bool,
+    diagnostic: Option<&'static str>,
+}
+
+impl RpcError {
+    fn request(status: Option<StatusCode>, source: reqwest::Error) -> Self {
+        let source = source.without_url();
+        if source.is_timeout() {
+            Self::Timeout { status, source }
+        } else {
+            Self::Transport { status, source }
+        }
+    }
+
+    pub(super) fn kind(&self, is_eth_call: bool) -> ChainReadFailureKind {
+        match self {
+            Self::Http {
+                status,
+                error: Some(error),
+            } if is_eth_call
+                && (status.is_success()
+                    || *status == StatusCode::BAD_REQUEST
+                    || *status == StatusCode::UNPROCESSABLE_ENTITY)
+                && error.evidence.reverted
+                && !error.evidence.uncertain =>
+            {
+                ChainReadFailureKind::Reverted
+            }
+            Self::Decode(_) => ChainReadFailureKind::Decode,
+            Self::Worker => ChainReadFailureKind::Internal,
+            #[cfg(test)]
+            Self::Mock(message) if is_eth_call && explicit_revert(message) => {
+                ChainReadFailureKind::Reverted
+            }
+            _ => ChainReadFailureKind::Transport,
+        }
+    }
+
+    // Only allowlisted diagnostics leave this boundary. Provider messages and data
+    // can contain upstream credentials, request details, or arbitrary revert text.
+    pub(super) fn diagnostic(&self, kind: ChainReadFailureKind) -> String {
+        match self {
+            Self::Http {
+                status,
+                error: Some(error),
+            } => {
+                let detail = if kind == ChainReadFailureKind::Reverted {
+                    Some("execution reverted")
+                } else if status.is_success() {
+                    error.evidence.diagnostic
+                } else {
+                    None
+                };
+                let code = error
+                    .code
+                    .as_ref()
+                    .and_then(Value::as_i64)
+                    .map(|code| format!(" code={code}"))
+                    .unwrap_or_default();
+                let has_message = error.message.is_some();
+                let has_data = error.data.is_some();
+                format!(
+                    "RPC error (HTTP {status}{code} message_present={has_message} data_present={has_data}){}",
+                    detail
+                        .map(|detail| format!(": {detail}"))
+                        .unwrap_or_default()
+                )
+            }
+            Self::Transport {
+                status: Some(status),
+                ..
+            }
+            | Self::Timeout {
+                status: Some(status),
+                ..
+            } => format!("{self} (HTTP {status})"),
+            _ => self.to_string(),
+        }
+    }
+}
+
+pub(super) async fn request<T: DeserializeOwned>(
+    client: &Client,
+    url: &str,
+    body: Value,
+) -> Result<T, RpcError> {
+    let mut response = client
+        .post(url)
+        .json(&body)
+        .send()
+        .await
+        .map_err(|error| RpcError::request(None, error))?;
+    let status = response.status();
+    let limit = if status.is_success() {
+        MAX_RPC_RESPONSE_BYTES
+    } else {
+        MAX_RPC_HTTP_ERROR_BYTES
+    };
+    let mut body = Vec::new();
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .map_err(|error| RpcError::request(Some(status), error))?
+    {
+        if chunk.len() > limit - body.len() {
+            return if status.is_success() {
+                Err(RpcError::Decode("response exceeds size limit"))
+            } else {
+                Err(RpcError::Http {
+                    status,
+                    error: None,
+                })
+            };
+        }
+        body.extend_from_slice(&chunk);
+    }
+    parse_response(status, &body)
+}
+
+fn parse_response<T: DeserializeOwned>(status: StatusCode, body: &[u8]) -> Result<T, RpcError> {
+    let payload = serde_json::from_slice::<Value>(body);
+    let error = payload
+        .as_ref()
+        .ok()
+        .and_then(|payload| payload.get("error"))
+        .filter(|error| !error.is_null())
+        .map(JsonRpcError::from_payload);
+    if !status.is_success() || error.is_some() {
+        return Err(RpcError::Http {
+            status,
+            error: error.map(Box::new),
+        });
+    }
+    let mut payload = payload.map_err(|_| RpcError::Decode("invalid JSON"))?;
+    let result = payload
+        .get_mut("result")
+        .map(Value::take)
+        .unwrap_or_default();
+    serde_json::from_value(result).map_err(|_| RpcError::Decode("missing or invalid result"))
+}
+
+impl JsonRpcError {
+    fn from_payload(payload: &Value) -> Self {
+        let mut budget = MAX_ERROR_NODES;
+        let mut evidence = ErrorEvidence::default();
+        inspect_error(payload, 0, &mut budget, &mut evidence);
+        Self {
+            code: payload.get("code").cloned(),
+            message: payload
+                .get("message")
+                .and_then(Value::as_str)
+                .map(str::to_owned),
+            data: payload.get("data").cloned(),
+            evidence,
+        }
+    }
+}
+
+fn inspect_error(value: &Value, depth: usize, budget: &mut usize, evidence: &mut ErrorEvidence) {
+    if depth >= MAX_ERROR_DEPTH || *budget == 0 || !value.is_object() {
+        evidence.uncertain = true;
+        return;
+    }
+    *budget -= 1;
+
+    let message = value
+        .get("message")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    if message.len() > MAX_ERROR_MESSAGE_BYTES {
+        evidence.uncertain = true;
+        return;
+    }
+    let message = message.trim().to_ascii_lowercase();
+    let code = value.get("code");
+    let details = value.get("details");
+    let mut node_reverted = false;
+    for code in [
+        code,
+        details.and_then(|details| details.get("normalizedCode")),
+        details.and_then(|details| details.get("originalCode")),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        match code.as_i64() {
+            Some(3) => node_reverted = true,
+            Some(-32000) if explicit_revert(&message) => node_reverted = true,
+            Some(-32602..=-32600 | -32005 | -32002 | -32001 | 401 | 403 | 429 | 500..=599) => {
+                evidence.uncertain = true;
+            }
+            _ => {}
+        }
+    }
+    inspect_transient_message(&message, evidence);
+    if let Some(original_message) = details
+        .and_then(|details| details.get("originalMessage"))
+        .and_then(Value::as_str)
+    {
+        if original_message.len() > MAX_ERROR_MESSAGE_BYTES {
+            evidence.uncertain = true;
+        } else {
+            inspect_transient_message(&original_message.to_ascii_lowercase(), evidence);
+        }
+    }
+    if code.and_then(Value::as_str).is_some_and(|code| {
+        code.starts_with("ErrUpstreams")
+            || matches!(
+                code,
+                "ErrEndpointMissingData"
+                    | "ErrEndpointCapacityExceeded"
+                    | "ErrEndpointRequestTimeout"
+                    | "ErrEndpointServerSideException"
+                    | "ErrEndpointUnauthorized"
+                    | "ErrEndpointUnsupported"
+            )
+    }) {
+        evidence.uncertain = true;
+    }
+
+    if details.is_some_and(|details| {
+        ["httpStatus", "statusCode"].iter().any(|key| {
+            matches!(
+                details.get(key).and_then(Value::as_i64),
+                Some(401 | 403 | 429 | 500..=599)
+            )
+        })
+    }) {
+        evidence.uncertain = true;
+    }
+
+    let data = value.get("data");
+    let nested_erpc_error = data.filter(|data| {
+        data.get("code")
+            .and_then(Value::as_str)
+            .is_some_and(|code| code.starts_with("ErrEndpoint") || code.starts_with("ErrUpstreams"))
+    });
+    let mut has_cause = nested_erpc_error.is_some();
+    if let Some(error) = nested_erpc_error {
+        inspect_error(error, depth + 1, budget, evidence);
+    }
+    for wrapper in [
+        Some(value),
+        data.filter(|_| nested_erpc_error.is_none()),
+        details,
+    ]
+    .into_iter()
+    .flatten()
+    {
+        // Aggregate failures contain opinions from multiple upstreams. A single
+        // nested revert is insufficient to identify their outcome.
+        if ["errors", "causes", "upstreamErrors"]
+            .iter()
+            .any(|key| wrapper.get(key).is_some())
+        {
+            evidence.uncertain = true;
+        }
+        for key in ["error", "cause"] {
+            if let Some(child) = wrapper.get(key).filter(|child| !child.is_null()) {
+                has_cause = true;
+                inspect_error(child, depth + 1, budget, evidence);
+            }
+        }
+    }
+    // A wrapper can defer to its cause. An unclassified leaf can contradict
+    // other evidence in the envelope, so keep the whole response retryable.
+    evidence.reverted |= node_reverted;
+    evidence.uncertain |= !node_reverted && !has_cause;
+}
+
+fn explicit_revert(message: &str) -> bool {
+    [
+        "execution reverted",
+        "execution revert",
+        "reverted",
+        "revert",
+    ]
+    .iter()
+    .any(|prefix| {
+        message.strip_prefix(prefix).is_some_and(|tail| {
+            tail.is_empty() || tail.starts_with([':', '(']) || tail.starts_with(" (")
+        })
+    })
+}
+
+fn inspect_transient_message(message: &str, evidence: &mut ErrorEvidence) {
+    if let Some(diagnostic) = transient_diagnostic(message) {
+        evidence.uncertain = true;
+        evidence.diagnostic.get_or_insert(diagnostic);
+    }
+}
+
+fn transient_diagnostic(message: &str) -> Option<&'static str> {
+    if message.contains("historical state") && message.contains("not available") {
+        return Some("historical state not available");
+    }
+    [
+        "missing trie node",
+        "state not available",
+        "state pruned",
+        "pruned state",
+        "header not found",
+        "block not found",
+        "unknown block",
+        "endpoint missing data",
+        "remote endpoint does not have this data",
+        "requested block is not available",
+        "archive data unavailable",
+        "limit exceeded",
+        "out of gas",
+        "too many requests",
+        "service unavailable",
+        "bad gateway",
+        "rate limit",
+        "timeout",
+        "timed out",
+        "connection reset",
+        "connection refused",
+        "temporarily unavailable",
+        "context canceled",
+        "deadline has elapsed",
+        "invalid params",
+        "upstreams exhausted",
+    ]
+    .into_iter()
+    .find(|diagnostic| message.contains(diagnostic))
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    fn rpc_error(status: StatusCode, error: Value) -> RpcError {
+        parse_response::<String>(
+            status,
+            &serde_json::to_vec(&json!({"jsonrpc": "2.0", "id": 1, "error": error})).unwrap(),
+        )
+        .unwrap_err()
+    }
+
+    #[test]
+    fn classifies_direct_and_wrapped_rpc_reverts() {
+        let custom = json!({"code": 3, "message": "execution reverted: private provider detail", "data": "0x1234abcd"});
+        let wrapped = json!({
+            "code": -32603,
+            "message": "forwarding failed",
+            "data": {"error": {
+                "code": "ErrEndpointExecutionException",
+                "details": {"normalizedCode": 3},
+                "cause": {"code": 3, "message": "execution reverted", "data": "0x"}
+            }}
+        });
+        for (status, error) in [
+            (
+                StatusCode::OK,
+                json!({"code": 3, "message": "execution reverted"}),
+            ),
+            (
+                StatusCode::OK,
+                json!({"code": 3, "message": "execution reverted", "data": ""}),
+            ),
+            (StatusCode::OK, custom.clone()),
+            (
+                StatusCode::OK,
+                json!({"code": -32000, "message": "Execution reverted: custom error"}),
+            ),
+            (StatusCode::OK, json!({"code": -32000, "message": "revert"})),
+            (
+                StatusCode::OK,
+                json!({
+                    "code": -32603,
+                    "data": {"code": "ErrEndpointExecutionException", "details": {"normalizedCode": 3}}
+                }),
+            ),
+            (StatusCode::OK, wrapped.clone()),
+            (StatusCode::BAD_REQUEST, wrapped.clone()),
+            (StatusCode::UNPROCESSABLE_ENTITY, wrapped),
+        ] {
+            let error = rpc_error(status, error);
+            assert_eq!(
+                error.kind(true),
+                ChainReadFailureKind::Reverted,
+                "{error:?}"
+            );
+            assert_eq!(error.kind(false), ChainReadFailureKind::Transport);
+        }
+
+        let error = rpc_error(StatusCode::OK, custom.clone());
+        let RpcError::Http {
+            status,
+            error: Some(payload),
+        } = &error
+        else {
+            panic!("expected preserved HTTP and JSON-RPC fields");
+        };
+        assert_eq!(*status, StatusCode::OK);
+        assert_eq!(payload.code.as_ref(), Some(&custom["code"]));
+        assert_eq!(payload.message.as_deref(), custom["message"].as_str());
+        assert_eq!(payload.data.as_ref(), Some(&custom["data"]));
+        let diagnostic = error.diagnostic(error.kind(true));
+        assert!(diagnostic.contains("execution reverted"));
+        assert!(!diagnostic.contains("private provider detail"));
+        assert!(!diagnostic.contains("1234abcd"));
+    }
+
+    #[test]
+    fn keeps_ambiguous_gateway_and_node_errors_retryable() {
+        for message in [
+            "missing trie node",
+            "header not found",
+            "state not available",
+            "state pruned",
+            "unknown block",
+            "execution reverted: header not found",
+            "cannot determine whether the execution reverted",
+        ] {
+            assert_eq!(
+                rpc_error(StatusCode::OK, json!({"code": -32000, "message": message})).kind(true),
+                ChainReadFailureKind::Transport,
+                "{message}"
+            );
+        }
+
+        let revert = json!({"code": 3, "message": "execution reverted"});
+        for status in [
+            StatusCode::UNAUTHORIZED,
+            StatusCode::FORBIDDEN,
+            StatusCode::TOO_MANY_REQUESTS,
+            StatusCode::BAD_GATEWAY,
+            StatusCode::SERVICE_UNAVAILABLE,
+        ] {
+            assert_eq!(
+                rpc_error(status, revert.clone()).kind(true),
+                ChainReadFailureKind::Transport
+            );
+            assert_eq!(
+                parse_response::<String>(status, b"gateway temporarily unavailable")
+                    .unwrap_err()
+                    .kind(true),
+                ChainReadFailureKind::Transport
+            );
+        }
+        let mut too_deep = revert.clone();
+        for _ in 0..MAX_ERROR_DEPTH {
+            too_deep = json!({"code": -32603, "cause": too_deep});
+        }
+        for error in [
+            too_deep,
+            json!({"code": 3, "cause": {"code": -32000, "message": "unknown block"}}),
+            json!({"code": "ErrUpstreamsExhausted", "cause": revert}),
+            json!({"code": -32603, "data": {"errors": [{"code": 429}, revert], "cause": revert}}),
+            json!({"code": -32603, "data": {"unrelated": revert}}),
+            json!({"code": 3, "details": {"originalMessage": "state pruned"}}),
+            json!({"code": -32603, "data": {"code": "ErrUpstreamsExhausted", "cause": revert}}),
+            json!({"code": 3, "cause": {"code": -32000, "message": "requested state is not present"}}),
+            json!({"code": 3, "details": {"statusCode": 503}}),
+            json!({"code": 3, "cause": {"code": -32005}}),
+            json!({"code": -32602, "cause": revert}),
+        ] {
+            assert_eq!(
+                rpc_error(StatusCode::OK, error).kind(true),
+                ChainReadFailureKind::Transport
+            );
+        }
+    }
+
+    #[test]
+    fn keeps_missing_and_invalid_rpc_results_as_decode_errors() {
+        for body in [
+            &b"not json"[..],
+            b"7",
+            b"null",
+            b"{}",
+            b"{\"result\":null}",
+            b"{\"result\":42}",
+        ] {
+            assert_eq!(
+                parse_response::<String>(StatusCode::OK, body)
+                    .unwrap_err()
+                    .kind(true),
+                ChainReadFailureKind::Decode
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn preserves_transport_failures_and_request_timeouts() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/private-path", listener.local_addr().unwrap());
+        let client = Client::builder()
+            .timeout(std::time::Duration::from_millis(100))
+            .build()
+            .unwrap();
+        let error = request::<String>(&client, &url, json!({}))
+            .await
+            .unwrap_err();
+        assert!(matches!(error, RpcError::Timeout { .. }));
+        assert_eq!(error.kind(true), ChainReadFailureKind::Transport);
+        assert!(!error.diagnostic(error.kind(true)).contains("private-path"));
+        drop(listener);
+
+        let error = request::<String>(&client, &url, json!({}))
+            .await
+            .unwrap_err();
+        assert!(matches!(error, RpcError::Transport { .. }));
+        assert_eq!(error.kind(true), ChainReadFailureKind::Transport);
+        assert!(!error.diagnostic(error.kind(true)).contains("private-path"));
+    }
+}

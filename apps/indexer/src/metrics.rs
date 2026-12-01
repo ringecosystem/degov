@@ -92,6 +92,7 @@ pub struct IndexerChunkRuntimeMetricsRow {
     pub current_chunk_size: Option<u32>,
     pub chunk_attempts_success_total: u64,
     pub chunk_attempts_failure_total: u64,
+    pub degraded_chain_reads: BTreeMap<&'static str, u64>,
     pub last_chain_pass_success_timestamp_seconds: Option<f64>,
     pub last_forward_advance_timestamp_seconds: Option<f64>,
     pub consecutive_failures: u64,
@@ -383,6 +384,19 @@ pub fn record_indexer_chunk_attempt(identity: &IndexerCheckpointIdentity, succes
     } else {
         row.chunk_attempts_failure_total = row.chunk_attempts_failure_total.saturating_add(1);
     }
+}
+
+pub(crate) fn record_indexer_degraded_chain_read(
+    identity: &IndexerCheckpointIdentity,
+    method: &'static str,
+) {
+    let (key, defaults) = runtime_chunk_row(identity);
+    let mut state = runtime_metrics_state()
+        .lock()
+        .expect("runtime metrics mutex is not poisoned");
+    let row = state.chunk_rows.entry(key).or_insert(defaults);
+    let count = row.degraded_chain_reads.entry(method).or_default();
+    *count = count.saturating_add(1);
 }
 
 pub async fn spawn_metrics_server(
@@ -733,6 +747,12 @@ pub fn render_prometheus_metrics_with_status(
         &mut output,
         "degov_indexer_chain_passes_total",
         "DeGov indexer contract set passes by result.",
+        "counter",
+    );
+    metric_header(
+        &mut output,
+        "degov_indexer_degraded_chain_reads_total",
+        "Deterministic state read reverts in committed DeGov indexer chunks.",
         "counter",
     );
     metric_header(
@@ -1170,6 +1190,16 @@ pub fn render_prometheus_metrics_with_status(
             &labels,
             row.last_forward_advance_timestamp_seconds,
         );
+        for (&method, &count) in &row.degraded_chain_reads {
+            let mut method_labels = labels.clone();
+            method_labels.push(("method", method.to_owned()));
+            append_metric(
+                &mut output,
+                "degov_indexer_degraded_chain_reads_total",
+                &method_labels,
+                count,
+            );
+        }
         append_metric(
             &mut output,
             "degov_indexer_consecutive_failures",

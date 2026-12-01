@@ -6,9 +6,10 @@ use log::{debug, error, info, warn};
 use thiserror::Error;
 
 use crate::{
-    ChainReadExecutionReport, ChainReadPlan, ChainReadPlanBuilder, ChainTool, CheckpointBlockRange,
-    CheckpointError, DaoContractAddresses, DaoEventDecodeError, DaoLogSource, DatalensConfig,
-    DatalensError, DatalensLogPage, DatalensLogQueryReader, DatalensQueryEffectivenessAggregation,
+    ChainReadExecutionReport, ChainReadFailure, ChainReadMethod, ChainReadPlan,
+    ChainReadPlanBuilder, ChainTool, CheckpointBlockRange, CheckpointError, DaoContractAddresses,
+    DaoEventDecodeError, DaoLogSource, DatalensConfig, DatalensError, DatalensLogPage,
+    DatalensLogQueryReader, DatalensQueryEffectivenessAggregation,
     DatalensQueryEffectivenessLogFields, DatalensQueryErrorClass, DecodedDaoEvent,
     GovernanceTokenStandard, InMemoryProposalProjectionRepository,
     InMemoryTimelockProjectionRepository, InMemoryTokenProjectionRepository,
@@ -697,6 +698,7 @@ pub trait IndexerOnchainRefreshTick: Send {
 
 struct ChunkProcessingResult {
     batch: IndexerProjectionBatch,
+    degraded_reads: Vec<ChainReadFailure>,
     metrics: ChunkProcessingMetrics,
     commit_to: Option<i64>,
     incomplete: Option<crate::DatalensIncomplete>,
@@ -741,6 +743,7 @@ struct DecodedChunk {
 
 struct ProjectedChunk {
     batch: IndexerProjectionBatch,
+    degraded_reads: Vec<ChainReadFailure>,
     event_counts: ProjectionEventCounts,
 }
 
@@ -1067,6 +1070,7 @@ where
                 return Err(transaction_error(&checkpoint_identity, range, error));
             }
             let write_duration = write_started_at.elapsed();
+            self.record_degraded_reads(range.from_block, commit_to, &processing.degraded_reads);
             let (deferred_drain_count, deferred_drain_duration) =
                 self.drain_deferred_onchain_refresh_tasks(range);
             self.run_proposal_timestamp_backfill(commit_to);
@@ -1475,6 +1479,7 @@ where
                     ..ChunkProcessingMetrics::default()
                 },
                 commit_to: None,
+                degraded_reads: Vec::new(),
                 incomplete,
             });
         };
@@ -1493,6 +1498,7 @@ where
 
         Ok(ChunkProcessingResult {
             batch: projected.batch,
+            degraded_reads: projected.degraded_reads,
             metrics: ChunkProcessingMetrics {
                 datalens_request_count,
                 returned_row_count,
@@ -1643,6 +1649,7 @@ where
             token: token_events.len(),
             timelock: timelock_events.len(),
         };
+        let mut degraded_reads = Vec::new();
         let mut proposal = self
             .contexts
             .proposal
@@ -1652,10 +1659,14 @@ where
             .transpose()
             .map_err(|error| IndexerRunnerError::Projection(format!("{error:?}")))?;
         if let Some(proposal) = proposal.as_mut()
-            && let Some(report) =
-                self.execute_chain_read_plan("proposal", &proposal.chain_read_plan)?
+            && let Some(report) = self.execute_chain_read_plan(
+                "proposal",
+                &proposal.chain_read_plan,
+                &mut degraded_reads,
+            )?
         {
             proposal.apply_chain_read_execution_report(&report);
+            proposal.clear_unobserved_state(&degraded_reads);
         }
 
         let vote = (!vote_events.is_empty())
@@ -1663,7 +1674,8 @@ where
             .transpose()
             .map_err(|error| IndexerRunnerError::Projection(format!("{error:?}")))?;
         if let Some(vote) = vote.as_ref() {
-            let _ = self.execute_chain_read_plan("vote", &vote.chain_read_plan)?;
+            let _ =
+                self.execute_chain_read_plan("vote", &vote.chain_read_plan, &mut degraded_reads)?;
         }
 
         let token_context = TokenProjectionContext {
@@ -1709,8 +1721,11 @@ where
             None
         };
         if let Some(timelock) = timelock.as_mut()
-            && let Some(report) =
-                self.execute_chain_read_plan("timelock", &timelock.chain_read_plan)?
+            && let Some(report) = self.execute_chain_read_plan(
+                "timelock",
+                &timelock.chain_read_plan,
+                &mut degraded_reads,
+            )?
         {
             timelock.apply_chain_read_execution_report(&report);
         }
@@ -1723,6 +1738,7 @@ where
                 timelock,
             },
             event_counts,
+            degraded_reads,
         })
     }
 
@@ -1730,6 +1746,7 @@ where
         &self,
         domain: &str,
         plan: &ChainReadPlan,
+        degraded_reads: &mut Vec<ChainReadFailure>,
     ) -> Result<Option<ChainReadExecutionReport>, IndexerRunnerError> {
         if plan.reads.is_empty() {
             return Ok(None);
@@ -1738,17 +1755,48 @@ where
             return Ok(None);
         };
 
-        match chain_tool.execute_read_plan(plan) {
-            Ok(report) => Ok(Some(report)),
-            Err(failures) if failures.can_commit_projection_writes() => {
-                Ok(Some(ChainReadExecutionReport {
-                    partial_failures: failures,
-                    ..ChainReadExecutionReport::default()
-                }))
+        let mut report = chain_tool.execute_read_plan_partial(plan);
+        report.partial_failures.required_failures.retain(|failure| {
+            if plan.can_degrade_event_state_revert(failure) {
+                degraded_reads.push(failure.clone());
+                false
+            } else {
+                true
             }
-            Err(failures) => Err(IndexerRunnerError::Projection(format!(
-                "{domain} chain reads failed: {failures:?}"
-            ))),
+        });
+        if !report.partial_failures.can_commit_projection_writes() {
+            return Err(IndexerRunnerError::Projection(format!(
+                "{domain} chain reads failed: {:?}",
+                report.partial_failures
+            )));
+        }
+        Ok(Some(report))
+    }
+
+    fn record_degraded_reads(&self, from_block: i64, to_block: i64, reads: &[ChainReadFailure]) {
+        let identity = &self.options.checkpoint_identity;
+        for failure in reads {
+            let method = match failure.key.method {
+                ChainReadMethod::TimelockOperationState => "timelock_operation_state",
+                ChainReadMethod::State => "governor_state",
+                _ => continue,
+            };
+            crate::metrics::record_indexer_degraded_chain_read(identity, method);
+            warn!(
+                "Datalens indexer committed with a degraded state read dao_code={} chain_id={} contract_set_id={} stream_id={} data_source_version={} from_block={} to_block={} method={} block_mode={:?} kind={:?} contract_address={} state_id={:?}",
+                identity.dao_code,
+                identity.chain_id,
+                identity.contract_set_id,
+                identity.stream_id,
+                identity.data_source_version,
+                from_block,
+                to_block,
+                method,
+                failure.key.block_mode,
+                failure.kind,
+                failure.key.contract_address,
+                failure.key.args.first(),
+            );
         }
     }
 }

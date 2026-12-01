@@ -649,11 +649,11 @@ pub fn project_timelock_events_with_proposal_links(
         event_order.push(input.log.id.clone());
         let common = common(context, &governor_address, &timelock_address, &input.log);
         if let Some(operation_id) = operation_id(&input.event) {
-            builder.add_timelock_operation_refresh(
-                operation_id,
-                input.log.block_number,
-                ChainReadReason::TimelockLifecycleRefresh,
-            );
+            let reason = match input.event {
+                DecodedTimelockEvent::CallSalt(_) => ChainReadReason::TimelockSaltRefresh,
+                _ => ChainReadReason::TimelockLifecycleRefresh,
+            };
+            builder.add_timelock_operation_refresh(operation_id, input.log.block_number, reason);
             operation_hints.insert(
                 format!("{}:hint:{}", input.log.id, input.event.event_name()),
                 operation_hint_write(&input.log.id, common.clone(), operation_id, &input.event),
