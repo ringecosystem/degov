@@ -252,6 +252,22 @@ impl RevertPath {
             _ => Self::Unrecognized,
         }
     }
+
+    fn revert_fields(self) -> (&'static [&'static str], &'static str) {
+        match self {
+            Self::Error => (&["code"], "message"),
+            Self::Details => (&["normalizedCode", "originalCode"], "originalMessage"),
+            _ => (&[], ""),
+        }
+    }
+
+    fn confirmed_message_field(self, value: &Value) -> Option<&'static str> {
+        let (codes, message) = self.revert_fields();
+        codes
+            .iter()
+            .any(|code| confirms_revert_code(value, code, message))
+            .then_some(message)
+    }
 }
 
 fn inspect_transient(
@@ -269,7 +285,8 @@ fn inspect_transient(
 
     match value {
         Value::Object(object) => {
-            let in_recognized_revert_path = matches!(path, RevertPath::Error | RevertPath::Details);
+            let (revert_codes, revert_message_field) = path.revert_fields();
+            let confirmed_message_field = path.confirmed_message_field(value);
             for (key, child) in object {
                 // A gateway envelope can wrap a downstream execution error.
                 // All embedded numeric codes must agree with the revert.
@@ -278,7 +295,17 @@ fn inspect_transient(
                     "normalizedCode" | "originalCode" => true,
                     _ => false,
                 };
-                if child.is_number() && check_code && !confirms_revert_code(value, key) {
+                let message_field = if revert_codes.contains(&key.as_str()) {
+                    revert_message_field
+                } else if key == "originalCode" {
+                    "originalMessage"
+                } else {
+                    "message"
+                };
+                if child.is_number()
+                    && check_code
+                    && !confirms_revert_code(value, key, message_field)
+                {
                     evidence.uncertain = true;
                 }
                 let code = child.as_i64().or_else(|| child.as_str()?.parse().ok());
@@ -305,15 +332,8 @@ fn inspect_transient(
                     "errors" | "causes" | "upstreamErrors" => true,
                     _ => false,
                 };
-                let confirmed_revert_reason = in_recognized_revert_path
-                    && matches!(key.as_str(), "message" | "originalMessage")
-                    && child.as_str().is_some_and(explicit_revert)
-                    && ["code", "normalizedCode", "originalCode"]
-                        .into_iter()
-                        .any(|code| {
-                            revert_message_field(value, code) == key
-                                && confirms_revert_code(value, code)
-                        });
+                let confirmed_revert_reason = confirmed_message_field == Some(key.as_str())
+                    && child.as_str().is_some_and(explicit_revert);
                 let child_path = if confirmed_revert_reason {
                     RevertPath::Reason
                 } else {
@@ -359,10 +379,11 @@ fn inspect_transient(
 
 fn has_confirmed_revert(value: &Value) -> bool {
     let details = value.get("details");
-    let confirmed_here = confirms_revert_code(value, "code")
+    let confirmed_here = RevertPath::Error.confirmed_message_field(value).is_some()
         || details.is_some_and(|details| {
-            confirms_revert_code(details, "normalizedCode")
-                || confirms_revert_code(details, "originalCode")
+            RevertPath::Details
+                .confirmed_message_field(details)
+                .is_some()
         });
 
     let mut causes = value
@@ -388,24 +409,11 @@ fn has_confirmed_revert(value: &Value) -> bool {
     }
 }
 
-fn revert_message_field(value: &Value, code_field: &str) -> &'static str {
-    if code_field == "originalCode"
-        && value
-            .get("originalMessage")
-            .and_then(Value::as_str)
-            .is_some()
-    {
-        "originalMessage"
-    } else {
-        "message"
-    }
-}
-
-fn confirms_revert_code(value: &Value, code_field: &str) -> bool {
+fn confirms_revert_code(value: &Value, code_field: &str, message_field: &str) -> bool {
     match value.get(code_field).and_then(Value::as_i64) {
         Some(3) => true,
         Some(-32000) => value
-            .get(revert_message_field(value, code_field))
+            .get(message_field)
             .and_then(Value::as_str)
             .is_some_and(|message| {
                 message.len() <= MAX_ERROR_MESSAGE_BYTES && explicit_revert(message)
@@ -505,7 +513,7 @@ mod tests {
                 StatusCode::OK,
                 json!({
                     "code": -32603,
-                    "data": {"code": "ErrEndpointExecutionException", "details": {"normalizedCode": 3}}
+                    "data": {"code": "ErrEndpointExecutionException", "details": {"normalizedCode": 3, "originalMessage": "execution reverted: missing state"}}
                 }),
             ),
             (StatusCode::OK, wrapped.clone()),
@@ -610,6 +618,8 @@ mod tests {
             json!({"code": 3, "data": {"details": [{"arbitrary": {"httpStatus": "429"}}]}}),
             json!({"code": 3, "data": {"details": [{"arbitrary": {"status": 502}}]}}),
             json!({"code": 3, "data": {"upstream": ["header not found", "state not available"]}}),
+            json!({"code": 3, "message": "execution reverted", "details": {"code": 3, "message": "execution reverted: upstream timeout"}}),
+            json!({"code": 3, "message": "execution reverted", "originalCode": 3, "originalMessage": "execution reverted: upstream timeout"}),
             json!({"code": 3, "message": "execution reverted", "details": {"code": -32000}}),
             json!({"code": 3, "message": "execution reverted", "details": {"originalCode": -32000}}),
             json!({"code": 3, "message": "execution reverted", "details": {"normalizedCode": -32000}}),
@@ -679,7 +689,7 @@ mod tests {
             ),
             (
                 json!({"normalizedCode": 3, "originalCode": -32000, "message": "Execution Reverted: missing state"}),
-                ChainReadFailureKind::Reverted,
+                ChainReadFailureKind::Transport,
             ),
         ] {
             let error = rpc_error(
