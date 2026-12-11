@@ -3,7 +3,7 @@ use sqlx::{Postgres, QueryBuilder};
 use super::types::*;
 
 pub(super) fn push_data_metric_order(
-    query: &mut QueryBuilder<'_, Postgres>,
+    query: &mut QueryBuilder<Postgres>,
     order_by: Option<&[DataMetricOrderByInput]>,
 ) {
     push_order(
@@ -16,7 +16,7 @@ pub(super) fn push_data_metric_order(
 }
 
 pub(super) fn push_proposal_order(
-    query: &mut QueryBuilder<'_, Postgres>,
+    query: &mut QueryBuilder<Postgres>,
     order_by: Option<&[ProposalOrderByInput]>,
 ) {
     push_order(
@@ -38,7 +38,7 @@ pub(super) fn push_proposal_order(
 }
 
 pub(super) fn push_vote_cast_group_order(
-    query: &mut QueryBuilder<'_, Postgres>,
+    query: &mut QueryBuilder<Postgres>,
     order_by: Option<&[VoteCastGroupOrderByInput]>,
 ) {
     push_order(
@@ -57,7 +57,7 @@ pub(super) fn push_vote_cast_group_order(
 }
 
 pub(super) fn push_event_order(
-    query: &mut QueryBuilder<'_, Postgres>,
+    query: &mut QueryBuilder<Postgres>,
     table: &'static str,
     order_by: Option<&[EventOrderByInput]>,
 ) {
@@ -87,7 +87,7 @@ pub(super) fn push_event_order(
 }
 
 pub(super) fn push_contributor_order(
-    query: &mut QueryBuilder<'_, Postgres>,
+    query: &mut QueryBuilder<Postgres>,
     order_by: Option<&[ContributorOrderByInput]>,
 ) {
     push_order(
@@ -112,7 +112,7 @@ pub(super) fn push_contributor_order(
 }
 
 pub(super) fn push_delegate_order(
-    query: &mut QueryBuilder<'_, Postgres>,
+    query: &mut QueryBuilder<Postgres>,
     order_by: Option<&[DelegateOrderByInput]>,
 ) {
     push_order(
@@ -133,7 +133,7 @@ pub(super) fn push_delegate_order(
 }
 
 pub(super) fn push_delegate_mapping_order(
-    query: &mut QueryBuilder<'_, Postgres>,
+    query: &mut QueryBuilder<Postgres>,
     order_by: Option<&[DelegateMappingOrderByInput]>,
 ) {
     push_order(
@@ -148,7 +148,7 @@ pub(super) fn push_delegate_mapping_order(
 }
 
 pub(super) fn push_order<T>(
-    query: &mut QueryBuilder<'_, Postgres>,
+    query: &mut QueryBuilder<Postgres>,
     order_by: &[T],
     to_sql: fn(&T) -> &'static str,
 ) {
@@ -180,7 +180,7 @@ mod tests {
         );
 
         assert_eq!(
-            query.sql(),
+            query.sql().as_str(),
             "SELECT * FROM proposal ORDER BY proposal.block_number ASC NULLS FIRST, proposal.block_timestamp ASC NULLS FIRST, proposal.id ASC"
         );
     }

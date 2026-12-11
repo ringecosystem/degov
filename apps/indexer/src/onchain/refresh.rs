@@ -11,7 +11,7 @@ use std::{
 use ethabi::{ParamType, Token, decode, encode, ethereum_types::U256};
 use serde_json::json;
 use sha3::{Digest, Keccak256};
-use sqlx::{PgPool, Postgres, QueryBuilder, Row, Transaction};
+use sqlx::{AssertSqlSafe, PgPool, Postgres, QueryBuilder, Row, Transaction};
 use thiserror::Error;
 
 use super::rpc::{self, RpcError};
@@ -1227,7 +1227,7 @@ where
         let next_run_at = now_ms.saturating_add(duration_millis_i64(
             onchain_refresh_retry_backoff_delay(self.config.retry_delay, self.config.max_attempts),
         ));
-        sqlx::query(&format!(
+        sqlx::query(AssertSqlSafe(format!(
             "WITH candidates AS (
                 SELECT id
                 FROM onchain_refresh_task
@@ -1247,7 +1247,7 @@ where
              FROM candidates
              WHERE onchain_refresh_task.id = candidates.id",
             retryable_error_sql = ONCHAIN_REFRESH_RETRYABLE_ERROR_SQL,
-        ))
+        )))
         .bind(MAX_ONCHAIN_REFRESH_EXHAUSTED_ARCHIVE_ROWS)
         .bind(attempts)
         .bind(next_run_at.to_string())
@@ -1267,7 +1267,7 @@ where
         let next_run_at = now_ms.saturating_add(duration_millis_i64(
             onchain_refresh_retry_backoff_delay(self.config.retry_delay, self.config.max_attempts),
         ));
-        sqlx::query(&format!(
+        sqlx::query(AssertSqlSafe(format!(
             "WITH candidates AS (
                 SELECT id
                 FROM onchain_refresh_task
@@ -1290,7 +1290,7 @@ where
              FROM candidates
              WHERE onchain_refresh_task.id = candidates.id",
             retryable_error_sql = ONCHAIN_REFRESH_RETRYABLE_ERROR_SQL,
-        ))
+        )))
         .bind(self.config.max_attempts)
         .bind(stale_before.to_string())
         .bind(MAX_ONCHAIN_REFRESH_EXHAUSTED_ARCHIVE_ROWS)
@@ -1305,7 +1305,7 @@ where
 
     async fn archive_exhausted_tasks(&self, now_ms: i64) -> Result<(), OnchainRefreshWorkerError> {
         let stale_before = now_ms.saturating_sub(duration_millis_i64(self.config.lock_ttl));
-        sqlx::query(&format!(
+        sqlx::query(AssertSqlSafe(format!(
             "WITH candidates AS (
                 SELECT id
                 FROM onchain_refresh_task
@@ -1324,14 +1324,14 @@ where
              FROM candidates
              WHERE onchain_refresh_task.id = candidates.id",
             retryable_error_sql = ONCHAIN_REFRESH_RETRYABLE_ERROR_SQL,
-        ))
+        )))
         .bind(self.config.max_attempts)
         .bind(MAX_ONCHAIN_REFRESH_EXHAUSTED_ARCHIVE_ROWS)
         .bind(now_ms.to_string())
         .execute(&self.pool)
         .await?;
 
-        sqlx::query(&format!(
+        sqlx::query(AssertSqlSafe(format!(
             "WITH candidates AS (
                 SELECT id
                 FROM onchain_refresh_task
@@ -1352,7 +1352,7 @@ where
              FROM candidates
              WHERE onchain_refresh_task.id = candidates.id",
             retryable_error_sql = ONCHAIN_REFRESH_RETRYABLE_ERROR_SQL,
-        ))
+        )))
         .bind(self.config.max_attempts)
         .bind(stale_before.to_string())
         .bind(MAX_ONCHAIN_REFRESH_EXHAUSTED_ARCHIVE_ROWS)
@@ -1460,7 +1460,7 @@ fn onchain_refresh_retry_backoff_delay(base_delay: Duration, attempts: i32) -> D
     base_delay.saturating_mul(multiplier)
 }
 
-fn push_attempt_limit(query: &mut QueryBuilder<'_, Postgres>, max_attempts: i32) {
+fn push_attempt_limit(query: &mut QueryBuilder<Postgres>, max_attempts: i32) {
     if max_attempts == DEFAULT_ONCHAIN_REFRESH_MAX_ATTEMPTS {
         query.push(DEFAULT_ONCHAIN_REFRESH_MAX_ATTEMPTS);
     } else {
@@ -1468,9 +1468,9 @@ fn push_attempt_limit(query: &mut QueryBuilder<'_, Postgres>, max_attempts: i32)
     }
 }
 
-fn push_onchain_refresh_scope_filter<'args>(
-    query: &mut QueryBuilder<'args, Postgres>,
-    scope: Option<&'args OnchainRefreshTaskScope>,
+fn push_onchain_refresh_scope_filter(
+    query: &mut QueryBuilder<Postgres>,
+    scope: Option<&OnchainRefreshTaskScope>,
 ) {
     if let Some(scope) = scope {
         query
@@ -3415,8 +3415,8 @@ async fn reconcile_current_delegate_relation_power_from_balance(
     Ok(())
 }
 
-fn push_delegate_relation_balance_refresh_query<'a>(
-    query: &mut QueryBuilder<'a, Postgres>,
+fn push_delegate_relation_balance_refresh_query(
+    query: &mut QueryBuilder<Postgres>,
     refreshes: &[DelegateRelationBalanceRefresh],
 ) {
     let contract_set_ids = refreshes
@@ -3932,10 +3932,10 @@ async fn read_live_delegate_power_overlay_relations(
     Ok(relations)
 }
 
-fn push_live_delegate_power_overlay_relations_query<'a>(
-    query: &mut QueryBuilder<'a, Postgres>,
-    scope: &'a LiveDelegateRelationScope,
-    accounts: &'a [String],
+fn push_live_delegate_power_overlay_relations_query(
+    query: &mut QueryBuilder<Postgres>,
+    scope: &LiveDelegateRelationScope,
+    accounts: &[String],
 ) {
     query
         .push("WITH scoped_accounts AS MATERIALIZED (SELECT account FROM unnest(")
@@ -3985,7 +3985,7 @@ fn push_live_delegate_power_overlay_relations_query<'a>(
 }
 
 fn push_optional_i32_predicate(
-    query: &mut QueryBuilder<'_, Postgres>,
+    query: &mut QueryBuilder<Postgres>,
     column_name: &'static str,
     value: Option<i32>,
 ) {
@@ -4000,10 +4000,10 @@ fn push_optional_i32_predicate(
     }
 }
 
-fn push_optional_string_predicate<'a>(
-    query: &mut QueryBuilder<'a, Postgres>,
+fn push_optional_string_predicate(
+    query: &mut QueryBuilder<Postgres>,
     column_name: &'static str,
-    value: &'a Option<String>,
+    value: &Option<String>,
 ) {
     query.push(" AND ").push(column_name);
     match value {
@@ -4930,7 +4930,7 @@ mod tests {
         let mut query = QueryBuilder::<Postgres>::new("");
 
         push_live_delegate_power_overlay_relations_query(&mut query, &scope, &accounts);
-        let sql = query.sql();
+        let sql = query.into_string();
 
         assert!(sql.contains("WITH scoped_accounts AS MATERIALIZED"));
         assert!(sql.contains("JOIN LATERAL"));
@@ -4950,7 +4950,7 @@ mod tests {
         let mut query = QueryBuilder::<Postgres>::new("SELECT 1 WHERE true");
 
         push_onchain_refresh_scope_filter(&mut query, Some(&scope));
-        let sql = query.sql();
+        let sql = query.into_string();
 
         assert!(sql.contains("chain_id = "));
         assert!(sql.contains("contract_set_id = "));
@@ -4974,7 +4974,7 @@ mod tests {
         let mut query = QueryBuilder::<Postgres>::new("");
 
         push_delegate_relation_balance_refresh_query(&mut query, &refreshes);
-        let sql = query.sql();
+        let sql = query.into_string();
 
         assert!(sql.contains("WITH refreshed AS MATERIALIZED"));
         assert!(sql.contains("unnest("));
@@ -5000,7 +5000,7 @@ mod tests {
         let mut query = QueryBuilder::<Postgres>::new("");
 
         push_delegate_relation_balance_refresh_query(&mut query, &refreshes);
-        let sql = query.sql();
+        let sql = query.into_string();
 
         assert!(sql.contains("mapping_edges AS"));
         assert!(sql.contains("effective_count_delta"));

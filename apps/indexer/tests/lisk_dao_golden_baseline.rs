@@ -9,7 +9,7 @@ use async_graphql::Request;
 use degov_datalens_indexer::{graphql, runtime::apply_migrations};
 use serde::Deserialize;
 use serde_json::json;
-use sqlx::{PgPool, postgres::PgPoolOptions};
+use sqlx::{AssertSqlSafe, PgPool, postgres::PgPoolOptions};
 use tokio::sync::{Mutex, MutexGuard};
 
 const BASELINE_JSON: &str =
@@ -145,13 +145,13 @@ impl TestDatabase {
         sqlx::query("DROP SCHEMA IF EXISTS squid_processor CASCADE")
             .execute(&pool)
             .await?;
-        sqlx::query(&format!(r#"DROP SCHEMA IF EXISTS "{schema}" CASCADE"#))
+        sqlx::query(AssertSqlSafe(format!(r#"DROP SCHEMA IF EXISTS "{schema}" CASCADE"#)))
             .execute(&pool)
             .await?;
-        sqlx::query(&format!(r#"CREATE SCHEMA "{schema}""#))
+        sqlx::query(AssertSqlSafe(format!(r#"CREATE SCHEMA "{schema}""#)))
             .execute(&pool)
             .await?;
-        sqlx::query(&format!(r#"SET search_path TO "{schema}""#))
+        sqlx::query(AssertSqlSafe(format!(r#"SET search_path TO "{schema}""#)))
             .execute(&pool)
             .await?;
         apply_migrations(&pool).await?;
@@ -168,10 +168,10 @@ impl TestDatabase {
         sqlx::query("DROP SCHEMA IF EXISTS squid_processor CASCADE")
             .execute(&self.pool)
             .await?;
-        sqlx::query(&format!(
+        sqlx::query(AssertSqlSafe(format!(
             r#"DROP SCHEMA IF EXISTS "{}" CASCADE"#,
             self.schema
-        ))
+        )))
         .execute(&self.pool)
         .await?;
 
@@ -190,7 +190,7 @@ impl Drop for TestDatabase {
                     let _ = sqlx::query("DROP SCHEMA IF EXISTS squid_processor CASCADE")
                         .execute(&pool)
                         .await;
-                    let _ = sqlx::query(&format!(r#"DROP SCHEMA IF EXISTS "{schema}" CASCADE"#))
+                    let _ = sqlx::query(AssertSqlSafe(format!(r#"DROP SCHEMA IF EXISTS "{schema}" CASCADE"#)))
                         .execute(&pool)
                         .await;
                 });
@@ -591,7 +591,7 @@ async fn assert_table_count(
     expected: i64,
 ) -> Result<(), sqlx::Error> {
     let query = format!("SELECT COUNT(*)::int8 AS total FROM {table}");
-    let (actual,): (i64,) = sqlx::query_as(&query).fetch_one(pool).await?;
+    let (actual,): (i64,) = sqlx::query_as(AssertSqlSafe(query)).fetch_one(pool).await?;
     assert_eq!(actual, expected, "unexpected {table} count");
 
     Ok(())

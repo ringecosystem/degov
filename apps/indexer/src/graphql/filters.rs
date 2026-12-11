@@ -2,10 +2,10 @@ use sqlx::{Postgres, QueryBuilder};
 
 use super::types::*;
 
-pub(super) fn push_proposal_where<'a>(
-    query: &mut QueryBuilder<'a, Postgres>,
-    implicit_scope: &'a GraphqlScope,
-    where_: Option<&'a ProposalWhereInput>,
+pub(super) fn push_proposal_where(
+    query: &mut QueryBuilder<Postgres>,
+    implicit_scope: &GraphqlScope,
+    where_: Option<&ProposalWhereInput>,
 ) {
     if !implicit_scope.is_empty() || where_.is_some() {
         query.push(" WHERE ");
@@ -26,11 +26,11 @@ pub(super) fn push_proposal_where<'a>(
     }
 }
 
-pub(super) fn push_proposal_filters<'a>(
-    query: &mut QueryBuilder<'a, Postgres>,
+pub(super) fn push_proposal_filters(
+    query: &mut QueryBuilder<Postgres>,
     has_condition: &mut bool,
-    implicit_scope: &'a GraphqlScope,
-    where_: &'a ProposalWhereInput,
+    implicit_scope: &GraphqlScope,
+    where_: &ProposalWhereInput,
     table_alias: &str,
 ) {
     push_scope_filters(query, has_condition, &where_.scope, table_alias);
@@ -136,11 +136,11 @@ pub(super) fn push_proposal_filters<'a>(
     }
 }
 
-pub(super) fn push_vote_cast_group_where<'a>(
-    query: &mut QueryBuilder<'a, Postgres>,
+pub(super) fn push_vote_cast_group_where(
+    query: &mut QueryBuilder<Postgres>,
     has_condition: &mut bool,
-    implicit_scope: &'a GraphqlScope,
-    where_: Option<&'a VoteCastGroupWhereInput>,
+    implicit_scope: &GraphqlScope,
+    where_: Option<&VoteCastGroupWhereInput>,
 ) {
     push_implicit_scope_filters(query, has_condition, implicit_scope, "", true);
     if let Some(where_) = where_ {
@@ -148,10 +148,10 @@ pub(super) fn push_vote_cast_group_where<'a>(
     }
 }
 
-pub(super) fn push_vote_cast_group_filters<'a>(
-    query: &mut QueryBuilder<'a, Postgres>,
+pub(super) fn push_vote_cast_group_filters(
+    query: &mut QueryBuilder<Postgres>,
     has_condition: &mut bool,
-    where_: &'a VoteCastGroupWhereInput,
+    where_: &VoteCastGroupWhereInput,
     table_alias: &str,
 ) {
     if let Some(id) = &where_.id_eq {
@@ -170,10 +170,10 @@ pub(super) fn push_vote_cast_group_filters<'a>(
     }
 }
 
-pub(super) fn push_event_where<'a>(
-    query: &mut QueryBuilder<'a, Postgres>,
-    implicit_scope: &'a GraphqlScope,
-    where_: Option<&'a impl ProposalEventWhere>,
+pub(super) fn push_event_where(
+    query: &mut QueryBuilder<Postgres>,
+    implicit_scope: &GraphqlScope,
+    where_: Option<&impl ProposalEventWhere>,
 ) {
     if !implicit_scope.is_empty() || where_.is_some() {
         query.push(" WHERE ");
@@ -191,10 +191,10 @@ pub(super) fn push_event_where<'a>(
     }
 }
 
-pub(super) fn push_data_metric_where<'a>(
-    query: &mut QueryBuilder<'a, Postgres>,
-    implicit_scope: &'a GraphqlScope,
-    where_: Option<&'a DataMetricWhereInput>,
+pub(super) fn push_data_metric_where(
+    query: &mut QueryBuilder<Postgres>,
+    implicit_scope: &GraphqlScope,
+    where_: Option<&DataMetricWhereInput>,
 ) {
     if !implicit_scope.is_empty() || where_.is_some() {
         query.push(" WHERE ");
@@ -209,10 +209,10 @@ pub(super) fn push_data_metric_where<'a>(
     }
 }
 
-pub(super) fn push_data_metric_filters<'a>(
-    query: &mut QueryBuilder<'a, Postgres>,
+pub(super) fn push_data_metric_filters(
+    query: &mut QueryBuilder<Postgres>,
     has_condition: &mut bool,
-    where_: &'a DataMetricWhereInput,
+    where_: &DataMetricWhereInput,
     table_alias: &str,
 ) {
     push_scope_filters(query, has_condition, &where_.scope, table_alias);
@@ -289,10 +289,10 @@ pub(super) fn push_data_metric_filters<'a>(
     }
 }
 
-pub(super) fn push_contributor_where<'a>(
-    query: &mut QueryBuilder<'a, Postgres>,
-    implicit_scope: &'a GraphqlScope,
-    where_: Option<&'a ContributorWhereInput>,
+pub(super) fn push_contributor_where(
+    query: &mut QueryBuilder<Postgres>,
+    implicit_scope: &GraphqlScope,
+    where_: Option<&ContributorWhereInput>,
 ) {
     if !implicit_scope.is_empty() || where_.is_some() {
         query.push(" WHERE ");
@@ -307,10 +307,10 @@ pub(super) fn push_contributor_where<'a>(
     }
 }
 
-pub(super) fn push_contributor_filters<'a>(
-    query: &mut QueryBuilder<'a, Postgres>,
+pub(super) fn push_contributor_filters(
+    query: &mut QueryBuilder<Postgres>,
     has_condition: &mut bool,
-    where_: &'a ContributorWhereInput,
+    where_: &ContributorWhereInput,
     table_alias: &str,
 ) {
     push_scope_filters(query, has_condition, &where_.scope, table_alias);
@@ -344,10 +344,10 @@ pub(super) fn push_contributor_filters<'a>(
     }
 }
 
-pub(super) fn push_delegate_where<'a>(
-    query: &mut QueryBuilder<'a, Postgres>,
-    implicit_scope: &'a GraphqlScope,
-    where_: Option<&'a DelegateWhereInput>,
+pub(super) fn push_delegate_where(
+    query: &mut QueryBuilder<Postgres>,
+    implicit_scope: &GraphqlScope,
+    where_: Option<&DelegateWhereInput>,
 ) {
     if !implicit_scope.is_empty() || where_.is_some() {
         query.push(" WHERE ");
@@ -362,10 +362,10 @@ pub(super) fn push_delegate_where<'a>(
     }
 }
 
-pub(super) fn push_delegate_profile_where<'a>(
-    query: &mut QueryBuilder<'a, Postgres>,
-    implicit_scope: &'a GraphqlScope,
-    where_: Option<&'a DelegateWhereInput>,
+pub(super) fn push_delegate_profile_where(
+    query: &mut QueryBuilder<Postgres>,
+    implicit_scope: &GraphqlScope,
+    where_: Option<&DelegateWhereInput>,
 ) {
     if !implicit_scope.is_empty() || where_.is_some() {
         query.push(" WHERE ");
@@ -380,10 +380,10 @@ pub(super) fn push_delegate_profile_where<'a>(
     }
 }
 
-fn push_delegate_profile_implicit_scope_filters<'a>(
-    query: &mut QueryBuilder<'a, Postgres>,
+fn push_delegate_profile_implicit_scope_filters(
+    query: &mut QueryBuilder<Postgres>,
     has_condition: &mut bool,
-    scope: &'a GraphqlScope,
+    scope: &GraphqlScope,
     table_alias: &str,
 ) {
     if let Some(chain_id) = scope.chain_id {
@@ -412,10 +412,10 @@ fn push_delegate_profile_implicit_scope_filters<'a>(
     }
 }
 
-fn push_delegate_profile_filters<'a>(
-    query: &mut QueryBuilder<'a, Postgres>,
+fn push_delegate_profile_filters(
+    query: &mut QueryBuilder<Postgres>,
     has_condition: &mut bool,
-    where_: &'a DelegateWhereInput,
+    where_: &DelegateWhereInput,
     table_alias: &str,
 ) {
     if let Some(chain_id) = where_.scope.chain_id_eq {
@@ -466,12 +466,12 @@ fn push_delegate_profile_filters<'a>(
     }
 }
 
-fn push_normalized_address_eq<'a>(
-    query: &mut QueryBuilder<'a, Postgres>,
+fn push_normalized_address_eq(
+    query: &mut QueryBuilder<Postgres>,
     has_condition: &mut bool,
     table_alias: &str,
     column: &str,
-    value: &'a str,
+    value: &str,
 ) {
     push_and(query, has_condition);
     query.push("lower(");
@@ -479,10 +479,10 @@ fn push_normalized_address_eq<'a>(
     query.push(") = lower(").push_bind(value).push(")");
 }
 
-pub(super) fn push_delegate_filters<'a>(
-    query: &mut QueryBuilder<'a, Postgres>,
+pub(super) fn push_delegate_filters(
+    query: &mut QueryBuilder<Postgres>,
     has_condition: &mut bool,
-    where_: &'a DelegateWhereInput,
+    where_: &DelegateWhereInput,
     table_alias: &str,
 ) {
     push_scope_filters(query, has_condition, &where_.scope, table_alias);
@@ -519,10 +519,10 @@ pub(super) fn push_delegate_filters<'a>(
     }
 }
 
-pub(super) fn push_delegate_mapping_where<'a>(
-    query: &mut QueryBuilder<'a, Postgres>,
-    implicit_scope: &'a GraphqlScope,
-    where_: Option<&'a DelegateMappingWhereInput>,
+pub(super) fn push_delegate_mapping_where(
+    query: &mut QueryBuilder<Postgres>,
+    implicit_scope: &GraphqlScope,
+    where_: Option<&DelegateMappingWhereInput>,
 ) {
     if !implicit_scope.is_empty() || where_.is_some() {
         query.push(" WHERE ");
@@ -543,10 +543,10 @@ pub(super) fn push_delegate_mapping_where<'a>(
     }
 }
 
-pub(super) fn push_scope_filters<'a>(
-    query: &mut QueryBuilder<'a, Postgres>,
+pub(super) fn push_scope_filters(
+    query: &mut QueryBuilder<Postgres>,
     has_condition: &mut bool,
-    scope: &'a ScopeWhereInput,
+    scope: &ScopeWhereInput,
     table_alias: &str,
 ) {
     if let Some(chain_id) = scope.chain_id_eq {
@@ -566,10 +566,10 @@ pub(super) fn push_scope_filters<'a>(
     }
 }
 
-pub(super) fn push_implicit_scope_filters<'a>(
-    query: &mut QueryBuilder<'a, Postgres>,
+pub(super) fn push_implicit_scope_filters(
+    query: &mut QueryBuilder<Postgres>,
     has_condition: &mut bool,
-    scope: &'a GraphqlScope,
+    scope: &GraphqlScope,
     table_alias: &str,
     include_contract_set_id: bool,
 ) {
@@ -601,10 +601,10 @@ pub(super) fn push_implicit_scope_filters<'a>(
     }
 }
 
-pub(super) fn push_implicit_event_scope_filters<'a>(
-    query: &mut QueryBuilder<'a, Postgres>,
+pub(super) fn push_implicit_event_scope_filters(
+    query: &mut QueryBuilder<Postgres>,
     has_condition: &mut bool,
-    scope: &'a GraphqlScope,
+    scope: &GraphqlScope,
     table_alias: &str,
 ) {
     push_implicit_scope_filters(query, has_condition, scope, table_alias, false);
@@ -623,12 +623,12 @@ pub(super) fn push_implicit_event_scope_filters<'a>(
 }
 
 pub(super) fn push_or_group<'a, T, F>(
-    query: &mut QueryBuilder<'a, Postgres>,
+    query: &mut QueryBuilder<Postgres>,
     has_condition: &mut bool,
     filters: &'a [T],
     mut push_filter: F,
 ) where
-    F: FnMut(&mut QueryBuilder<'a, Postgres>, &mut bool, &'a T),
+    F: FnMut(&mut QueryBuilder<Postgres>, &mut bool, &'a T),
 {
     if filters.is_empty() {
         return;
@@ -651,7 +651,7 @@ pub(super) fn push_or_group<'a, T, F>(
 }
 
 pub(super) fn push_column_eq<'a, T>(
-    query: &mut QueryBuilder<'a, Postgres>,
+    query: &mut QueryBuilder<Postgres>,
     has_condition: &mut bool,
     table_alias: &str,
     column: &str,
@@ -664,38 +664,38 @@ pub(super) fn push_column_eq<'a, T>(
     query.push(" = ").push_bind(value);
 }
 
-pub(super) fn push_numeric_column_eq<'a>(
-    query: &mut QueryBuilder<'a, Postgres>,
+pub(super) fn push_numeric_column_eq(
+    query: &mut QueryBuilder<Postgres>,
     has_condition: &mut bool,
     table_alias: &str,
     column: &str,
-    value: &'a str,
+    value: &str,
 ) {
     push_and(query, has_condition);
     push_qualified_column(query, table_alias, column);
     query.push(" = ").push_bind(value).push("::numeric");
 }
 
-fn push_column_comparison<'a>(
-    query: &mut QueryBuilder<'a, Postgres>,
+fn push_column_comparison(
+    query: &mut QueryBuilder<Postgres>,
     has_condition: &mut bool,
     table_alias: &str,
     column: &str,
     operator: &'static str,
-    value: &'a str,
+    value: &str,
 ) {
     push_and(query, has_condition);
     push_qualified_column(query, table_alias, column);
     query.push(operator).push_bind(value);
 }
 
-fn push_numeric_column_comparison<'a>(
-    query: &mut QueryBuilder<'a, Postgres>,
+fn push_numeric_column_comparison(
+    query: &mut QueryBuilder<Postgres>,
     has_condition: &mut bool,
     table_alias: &str,
     column: &str,
     operator: &'static str,
-    value: &'a str,
+    value: &str,
 ) {
     push_and(query, has_condition);
     push_qualified_column(query, table_alias, column);
@@ -705,13 +705,13 @@ fn push_numeric_column_comparison<'a>(
         .push("::numeric(78,0)");
 }
 
-fn push_millisecond_timestamp_comparison<'a>(
-    query: &mut QueryBuilder<'a, Postgres>,
+fn push_millisecond_timestamp_comparison(
+    query: &mut QueryBuilder<Postgres>,
     has_condition: &mut bool,
     table_alias: &str,
     column: &str,
     operator: &'static str,
-    value: &'a str,
+    value: &str,
 ) {
     push_and(query, has_condition);
     query.push("(CASE WHEN ");
@@ -727,11 +727,11 @@ fn push_millisecond_timestamp_comparison<'a>(
         .push("::numeric(78,0)");
 }
 
-fn push_proposal_id_eq<'a>(
-    query: &mut QueryBuilder<'a, Postgres>,
+fn push_proposal_id_eq(
+    query: &mut QueryBuilder<Postgres>,
     has_condition: &mut bool,
     table_alias: &str,
-    proposal_id: &'a str,
+    proposal_id: &str,
 ) {
     let values = proposal_id_compat_values(proposal_id);
     if values.len() == 1 {
@@ -758,7 +758,7 @@ fn push_proposal_id_eq<'a>(
 }
 
 pub(super) fn push_qualified_column(
-    query: &mut QueryBuilder<'_, Postgres>,
+    query: &mut QueryBuilder<Postgres>,
     table_alias: &str,
     column: &str,
 ) {
@@ -769,7 +769,7 @@ pub(super) fn push_qualified_column(
     }
 }
 
-pub(super) fn push_and(query: &mut QueryBuilder<'_, Postgres>, has_condition: &mut bool) {
+pub(super) fn push_and(query: &mut QueryBuilder<Postgres>, has_condition: &mut bool) {
     if *has_condition {
         query.push(" AND ");
     } else {
@@ -797,7 +797,7 @@ mod tests {
 
         push_proposal_where(&mut query, &scope, Some(&where_));
 
-        let sql = query.sql();
+        let sql = query.into_string();
         assert!(!sql.contains(untrusted_value));
         assert!(sql.contains("proposal.block_number = $1::numeric(78,0)"));
         assert!(sql.contains("proposal.block_number > $2::numeric(78,0)"));
@@ -820,7 +820,7 @@ mod tests {
 
         push_vote_cast_group_filters(&mut query, &mut has_condition, &where_, "vote_cast_group");
 
-        assert!(!query.sql().contains(untrusted_id));
-        assert!(query.sql().contains("vote_cast_group.id = $1"));
+        assert!(!query.sql().as_str().contains(untrusted_id));
+        assert!(query.sql().as_str().contains("vote_cast_group.id = $1"));
     }
 }

@@ -471,12 +471,12 @@ async fn finalized_provisional_segment_ids(
 ) -> Result<(Vec<String>, Vec<String>), PostgresIndexerRunnerStoreError> {
     let rows = match source {
         Some(source) => {
-            sqlx::query(&format!(
+            sqlx::query(AssertSqlSafe(format!(
                 "{FINALIZED_PROVISIONAL_SEGMENT_SELECT}
            AND source = $4
            AND range_end_block <= $5::NUMERIC(78, 0)
            AND COALESCE(anchor_block_number, range_end_block) <= $5::NUMERIC(78, 0)"
-            ))
+            )))
             .bind(&identity.dao_code)
             .bind(identity.chain_id)
             .bind(&identity.contract_set_id)
@@ -486,11 +486,11 @@ async fn finalized_provisional_segment_ids(
             .await?
         }
         None => {
-            sqlx::query(&format!(
+            sqlx::query(AssertSqlSafe(format!(
                 "{FINALIZED_PROVISIONAL_SEGMENT_SELECT}
            AND range_end_block <= $4::NUMERIC(78, 0)
            AND COALESCE(anchor_block_number, range_end_block) <= $4::NUMERIC(78, 0)"
-            ))
+            )))
             .bind(&identity.dao_code)
             .bind(identity.chain_id)
             .bind(&identity.contract_set_id)
@@ -565,7 +565,7 @@ async fn mark_segments_finalized(
 
 async fn mark_finalized_overlay_table(
     transaction: &mut Transaction<'_, Postgres>,
-    table: &str,
+    table: &'static str,
     identity: &IndexerCheckpointIdentity,
     source: Option<&str>,
     segment_ids: &[String],
@@ -574,7 +574,7 @@ async fn mark_finalized_overlay_table(
         return Ok(0);
     }
 
-    let result = sqlx::query(&format!(
+    let result = sqlx::query(AssertSqlSafe(format!(
         "UPDATE {table}
          SET status = 'finalized',
              updated_at = now()
@@ -584,7 +584,7 @@ async fn mark_finalized_overlay_table(
            AND contract_set_id = $3
            AND ($4::TEXT IS NULL OR source = $4)
            AND segment_id = ANY($5::TEXT[])"
-    ))
+    )))
     .bind(&identity.dao_code)
     .bind(identity.chain_id)
     .bind(&identity.contract_set_id)
@@ -652,11 +652,11 @@ async fn mark_available_segments_invalid(
 
 async fn mark_available_overlay_table_invalid(
     transaction: &mut Transaction<'_, Postgres>,
-    table: &str,
+    table: &'static str,
     scope: &ProvisionalRollbackScope,
     from_block: i64,
 ) -> Result<usize, PostgresIndexerRunnerStoreError> {
-    let result = sqlx::query(&format!(
+    let result = sqlx::query(AssertSqlSafe(format!(
         "UPDATE {table}
          SET status = 'invalid',
              updated_at = now()
@@ -666,7 +666,7 @@ async fn mark_available_overlay_table_invalid(
            AND contract_set_id = $3
            AND ($4::TEXT IS NULL OR source = $4)
            AND (anchor_block_number IS NULL OR anchor_block_number >= $5::NUMERIC(78, 0))"
-    ))
+    )))
     .bind(&scope.dao_code)
     .bind(scope.chain_id)
     .bind(&scope.contract_set_id)

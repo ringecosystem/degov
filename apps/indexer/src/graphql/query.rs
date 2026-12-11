@@ -309,7 +309,7 @@ pub(super) async fn count_proposals(
     Ok(total)
 }
 
-fn indexer_status_query<'a>() -> QueryBuilder<'a, Postgres> {
+fn indexer_status_query() -> QueryBuilder<Postgres> {
     QueryBuilder::<Postgres>::new(
         r#"
         WITH selector_coverage AS (
@@ -379,9 +379,9 @@ fn indexer_status_query<'a>() -> QueryBuilder<'a, Postgres> {
     )
 }
 
-fn push_indexer_status_where<'a>(
-    query: &mut QueryBuilder<'a, Postgres>,
-    implicit_scope: &'a GraphqlScope,
+fn push_indexer_status_where(
+    query: &mut QueryBuilder<Postgres>,
+    implicit_scope: &GraphqlScope,
 ) {
     if implicit_scope.dao_code.is_some()
         || implicit_scope.chain_id.is_some()
@@ -419,7 +419,7 @@ fn push_indexer_status_where<'a>(
     }
 }
 
-fn push_indexer_status_order(query: &mut QueryBuilder<'_, Postgres>) {
+fn push_indexer_status_order(query: &mut QueryBuilder<Postgres>) {
     query.push(" ORDER BY checkpoint.dao_code ASC, checkpoint.chain_id ASC, checkpoint.contract_set_id ASC");
 }
 
@@ -978,10 +978,10 @@ fn contributor_candidate_limit(offset: i32, limit: i32) -> i32 {
         .min(CONTRIBUTOR_CANDIDATE_MAX_LIMIT)
 }
 
-fn push_contributor_candidate_where<'a>(
-    query: &mut QueryBuilder<'a, Postgres>,
-    implicit_scope: &'a GraphqlScope,
-    where_: Option<&'a ContributorWhereInput>,
+fn push_contributor_candidate_where(
+    query: &mut QueryBuilder<Postgres>,
+    implicit_scope: &GraphqlScope,
+    where_: Option<&ContributorWhereInput>,
     source: ContributorCandidateSource,
 ) {
     query.push(" WHERE ");
@@ -1031,10 +1031,10 @@ fn push_contributor_candidate_where<'a>(
     }
 }
 
-fn push_contributor_candidate_filters<'a>(
-    query: &mut QueryBuilder<'a, Postgres>,
+fn push_contributor_candidate_filters(
+    query: &mut QueryBuilder<Postgres>,
     has_condition: &mut bool,
-    where_: &'a ContributorWhereInput,
+    where_: &ContributorWhereInput,
     source: ContributorCandidateSource,
 ) {
     let table_alias = match source {
@@ -1062,11 +1062,11 @@ fn push_contributor_candidate_filters<'a>(
     }
 }
 
-fn push_contributor_candidate_id_eq<'a>(
-    query: &mut QueryBuilder<'a, Postgres>,
+fn push_contributor_candidate_id_eq(
+    query: &mut QueryBuilder<Postgres>,
     has_condition: &mut bool,
     source: ContributorCandidateSource,
-    id: &'a str,
+    id: &str,
 ) {
     push_and(query, has_condition);
     push_contributor_candidate_id_column(query, source);
@@ -1074,7 +1074,7 @@ fn push_contributor_candidate_id_eq<'a>(
 }
 
 fn push_contributor_candidate_id_column(
-    query: &mut QueryBuilder<'_, Postgres>,
+    query: &mut QueryBuilder<Postgres>,
     source: ContributorCandidateSource,
 ) {
     match source {
@@ -1611,7 +1611,7 @@ mod tests {
     #[test]
     fn test_indexer_status_provisional_height_matches_contract_dataset_key() {
         let query = indexer_status_query();
-        let sql = query.sql();
+        let sql = query.into_string();
 
         assert!(sql.contains("provisional.dataset_key = split_part"));
         assert!(sql.contains("split_part(checkpoint.contract_set_id, 'dataset=', 2)"));

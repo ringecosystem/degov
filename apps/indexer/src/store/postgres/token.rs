@@ -570,7 +570,7 @@ async fn insert_token_transfer_batch(
 
 async fn fetch_inserted_operation_keys(
     transaction: &mut Transaction<'_, Postgres>,
-    mut query: QueryBuilder<'_, Postgres>,
+    mut query: QueryBuilder<Postgres>,
 ) -> Result<Vec<(String, String)>, PostgresIndexerRunnerStoreError> {
     Ok(query
         .build()
