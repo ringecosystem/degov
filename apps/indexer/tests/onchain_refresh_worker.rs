@@ -28,7 +28,7 @@ use degov_datalens_indexer::{
         worker::{OnchainRefreshWorkerBatchScope, OnchainRefreshWorkerScopeSchedule},
     },
 };
-use sqlx::{PgPool, Row, postgres::PgPoolOptions};
+use sqlx::{AssertSqlSafe, PgPool, Row, postgres::PgPoolOptions};
 use tokio::sync::{Mutex, MutexGuard};
 
 static SCHEMA_COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -413,7 +413,7 @@ impl TestDatabase {
         sqlx::query("DROP SCHEMA IF EXISTS squid_processor CASCADE")
             .execute(&setup_pool)
             .await?;
-        sqlx::query(&format!(r#"CREATE SCHEMA "{schema}""#))
+        sqlx::query(AssertSqlSafe(format!(r#"CREATE SCHEMA "{schema}""#)))
             .execute(&setup_pool)
             .await?;
         setup_pool.close().await;
@@ -437,10 +437,10 @@ impl TestDatabase {
         sqlx::query("DROP SCHEMA IF EXISTS squid_processor CASCADE")
             .execute(&self.pool)
             .await?;
-        sqlx::query(&format!(
+        sqlx::query(AssertSqlSafe(format!(
             r#"DROP SCHEMA IF EXISTS "{}" CASCADE"#,
             self.schema
-        ))
+        )))
         .execute(&self.pool)
         .await?;
 
@@ -459,7 +459,7 @@ impl Drop for TestDatabase {
                     let _ = sqlx::query("DROP SCHEMA IF EXISTS squid_processor CASCADE")
                         .execute(&pool)
                         .await;
-                    let _ = sqlx::query(&format!(r#"DROP SCHEMA IF EXISTS "{schema}" CASCADE"#))
+                    let _ = sqlx::query(AssertSqlSafe(format!(r#"DROP SCHEMA IF EXISTS "{schema}" CASCADE"#)))
                         .execute(&pool)
                         .await;
                 });
@@ -4201,7 +4201,7 @@ async fn assert_balance_checkpoint(
 }
 
 async fn assert_table_count(pool: &PgPool, table: &str, expected: i64) -> Result<(), sqlx::Error> {
-    let count: i64 = sqlx::query(&format!("SELECT count(*)::BIGINT FROM {table}"))
+    let count: i64 = sqlx::query(AssertSqlSafe(format!("SELECT count(*)::BIGINT FROM {table}")))
         .fetch_one(pool)
         .await?
         .get(0);
@@ -4419,9 +4419,9 @@ async fn assert_scoped_checkpoint_count(
     account: &str,
     expected: i64,
 ) -> Result<(), sqlx::Error> {
-    let count: i64 = sqlx::query(&format!(
+    let count: i64 = sqlx::query(AssertSqlSafe(format!(
         "SELECT count(*)::BIGINT FROM {table} WHERE account = $1"
-    ))
+    )))
     .bind(account)
     .fetch_one(pool)
     .await?

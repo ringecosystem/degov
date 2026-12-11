@@ -841,9 +841,9 @@ async fn read_deferred_onchain_refresh_candidates(
         .collect())
 }
 
-fn push_deferred_onchain_refresh_scope_filter<'args>(
-    query: &mut QueryBuilder<'args, Postgres>,
-    scope: Option<&'args crate::OnchainRefreshTaskScope>,
+fn push_deferred_onchain_refresh_scope_filter(
+    query: &mut QueryBuilder<Postgres>,
+    scope: Option<&crate::OnchainRefreshTaskScope>,
 ) {
     if let Some(scope) = scope {
         query
@@ -856,9 +856,9 @@ fn push_deferred_onchain_refresh_scope_filter<'args>(
     }
 }
 
-fn push_contributor_coverage_repair_scope_filter<'args>(
-    query: &mut QueryBuilder<'args, Postgres>,
-    scope: Option<&'args crate::OnchainRefreshTaskScope>,
+fn push_contributor_coverage_repair_scope_filter(
+    query: &mut QueryBuilder<Postgres>,
+    scope: Option<&crate::OnchainRefreshTaskScope>,
 ) {
     if let Some(scope) = scope {
         query
@@ -944,8 +944,8 @@ mod tests {
         push_deferred_onchain_refresh_scope_filter(&mut deferred_query, Some(&scope));
         push_contributor_coverage_repair_scope_filter(&mut repair_query, Some(&scope));
 
-        let deferred_sql = deferred_query.sql();
-        let repair_sql = repair_query.sql();
+        let deferred_sql = deferred_query.into_string();
+        let repair_sql = repair_query.into_string();
         assert!(deferred_sql.contains("dao_code = "));
         assert!(!deferred_sql.contains("dao_code IS NOT DISTINCT FROM"));
         assert!(repair_sql.contains("contributor.dao_code = "));

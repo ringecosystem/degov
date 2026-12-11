@@ -1,6 +1,6 @@
 use anyhow as runtime_anyhow;
 use runtime_anyhow::{Context, Result};
-use sqlx::{PgConnection, PgPool, migrate::Migrator, postgres::PgPoolOptions};
+use sqlx::{AssertSqlSafe, PgConnection, PgPool, migrate::Migrator, postgres::PgPoolOptions};
 use std::time::Duration;
 
 use crate::required_env;
@@ -880,8 +880,8 @@ async fn repair_token_timestamps_millis_once(connection: &mut PgConnection) -> R
 
 async fn repair_timestamp_millis_column(
     connection: &mut PgConnection,
-    table_name: &str,
-    column_name: &str,
+    table_name: &'static str,
+    column_name: &'static str,
     millis_threshold: i64,
 ) -> Result<u64, sqlx::Error> {
     let sql = format!(
@@ -891,7 +891,7 @@ async fn repair_timestamp_millis_column(
            AND {column_name} < $1"
     );
 
-    let result = sqlx::query(&sql)
+    let result = sqlx::query(AssertSqlSafe(sql))
         .bind(millis_threshold)
         .execute(&mut *connection)
         .await?;
@@ -901,7 +901,7 @@ async fn repair_timestamp_millis_column(
 
 async fn purge_stale_provisional_table_rows(
     connection: &mut PgConnection,
-    table: &str,
+    table: &'static str,
     retention_days: u64,
     batch_size: i64,
 ) -> Result<u64> {
@@ -919,7 +919,7 @@ async fn purge_stale_provisional_table_rows(
 
     let mut deleted_total = 0_u64;
     loop {
-        let deleted = sqlx::query(&sql)
+        let deleted = sqlx::query(AssertSqlSafe(sql.as_str()))
             .bind(retention_days as i64)
             .bind(batch_size)
             .execute(&mut *connection)
@@ -1046,7 +1046,7 @@ async fn repair_deferred_candidate_index_bloat_once(connection: &mut PgConnectio
             if !exists {
                 continue;
             }
-            sqlx::query(&format!("REINDEX INDEX CONCURRENTLY {index_name}"))
+            sqlx::query(AssertSqlSafe(format!("REINDEX INDEX CONCURRENTLY {index_name}")))
                 .execute(&mut *connection)
                 .await
                 .with_context(|| format!("reindex {index_name}"))?;
@@ -1188,7 +1188,10 @@ async fn drop_invalid_runtime_indexes_for_connection(connection: &mut PgConnecti
     Ok(())
 }
 
-async fn drop_invalid_runtime_index(connection: &mut PgConnection, index_name: &str) -> Result<()> {
+async fn drop_invalid_runtime_index(
+    connection: &mut PgConnection,
+    index_name: &'static str,
+) -> Result<()> {
     let invalid_exists: bool = sqlx::query_scalar(
         "SELECT EXISTS (
             SELECT 1
@@ -1206,9 +1209,9 @@ async fn drop_invalid_runtime_index(connection: &mut PgConnection, index_name: &
     .with_context(|| format!("check invalid runtime index {index_name}"))?;
 
     if invalid_exists {
-        sqlx::query(&format!(
+        sqlx::query(AssertSqlSafe(format!(
             r#"DROP INDEX CONCURRENTLY IF EXISTS "{index_name}""#
-        ))
+        )))
         .execute(connection)
         .await
         .with_context(|| format!("drop invalid runtime index {index_name}"))?;
@@ -1219,8 +1222,8 @@ async fn drop_invalid_runtime_index(connection: &mut PgConnection, index_name: &
 
 async fn execute_concurrent_runtime_index(
     connection: &mut PgConnection,
-    index_name: &str,
-    statement: &str,
+    index_name: &'static str,
+    statement: &'static str,
 ) -> Result<()> {
     const MAX_ATTEMPTS: usize = 3;
 

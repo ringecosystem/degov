@@ -1,5 +1,5 @@
 use degov_datalens_indexer::{PostgresIndexerRunnerStore, runtime::apply_schema_migrations};
-use sqlx::postgres::PgPoolOptions;
+use sqlx::{AssertSqlSafe, postgres::PgPoolOptions};
 
 use super::*;
 
@@ -12,10 +12,10 @@ async fn test_degraded_timelock_reschedule_persists_in_and_across_postgres_chunk
         .connect(&database_url)
         .await?;
     let schema = format!("timelock_reschedule_{}", std::process::id());
-    sqlx::query(&format!("CREATE SCHEMA {schema}"))
+    sqlx::query(AssertSqlSafe(format!("CREATE SCHEMA {schema}")))
         .execute(&pool)
         .await?;
-    sqlx::query(&format!("SET search_path TO {schema}"))
+    sqlx::query(AssertSqlSafe(format!("SET search_path TO {schema}")))
         .execute(&pool)
         .await?;
 
@@ -120,7 +120,7 @@ async fn test_degraded_timelock_reschedule_persists_in_and_across_postgres_chunk
         Ok(())
     }
     .await;
-    sqlx::query(&format!("DROP SCHEMA {schema} CASCADE"))
+    sqlx::query(AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
         .execute(&pool)
         .await?;
     result
@@ -242,10 +242,10 @@ async fn test_timelock_reschedule_and_execution_replay_in_postgres()
         .connect(&database_url)
         .await?;
     let schema = format!("timelock_execution_{}", std::process::id());
-    sqlx::query(&format!("CREATE SCHEMA {schema}"))
+    sqlx::query(AssertSqlSafe(format!("CREATE SCHEMA {schema}")))
         .execute(&pool)
         .await?;
-    sqlx::query(&format!("SET search_path TO {schema}"))
+    sqlx::query(AssertSqlSafe(format!("SET search_path TO {schema}")))
         .execute(&pool)
         .await?;
 
@@ -269,7 +269,7 @@ async fn test_timelock_reschedule_and_execution_replay_in_postgres()
         Ok(())
     }
     .await;
-    sqlx::query(&format!("DROP SCHEMA {schema} CASCADE"))
+    sqlx::query(AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
         .execute(&pool)
         .await?;
     result

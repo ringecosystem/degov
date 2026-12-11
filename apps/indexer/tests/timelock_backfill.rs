@@ -12,7 +12,7 @@ use degov_datalens_indexer::{
         repair_timelock_proposal_links_with_pool,
     },
 };
-use sqlx::{PgPool, Row, postgres::PgPoolOptions};
+use sqlx::{AssertSqlSafe, PgPool, Row, postgres::PgPoolOptions};
 use tokio::sync::{Mutex, MutexGuard};
 
 static SCHEMA_COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -38,7 +38,7 @@ impl TestDatabase {
         sqlx::query("DROP SCHEMA IF EXISTS squid_processor CASCADE")
             .execute(&setup_pool)
             .await?;
-        sqlx::query(&format!(r#"CREATE SCHEMA "{schema}""#))
+        sqlx::query(AssertSqlSafe(format!(r#"CREATE SCHEMA "{schema}""#)))
             .execute(&setup_pool)
             .await?;
         setup_pool.close().await;
@@ -60,10 +60,10 @@ impl TestDatabase {
         sqlx::query("DROP SCHEMA IF EXISTS squid_processor CASCADE")
             .execute(&self.pool)
             .await?;
-        sqlx::query(&format!(
+        sqlx::query(AssertSqlSafe(format!(
             r#"DROP SCHEMA IF EXISTS "{}" CASCADE"#,
             self.schema
-        ))
+        )))
         .execute(&self.pool)
         .await?;
 
@@ -82,7 +82,7 @@ impl Drop for TestDatabase {
                     let _ = sqlx::query("DROP SCHEMA IF EXISTS squid_processor CASCADE")
                         .execute(&pool)
                         .await;
-                    let _ = sqlx::query(&format!(r#"DROP SCHEMA IF EXISTS "{schema}" CASCADE"#))
+                    let _ = sqlx::query(AssertSqlSafe(format!(r#"DROP SCHEMA IF EXISTS "{schema}" CASCADE"#)))
                         .execute(&pool)
                         .await;
                 });

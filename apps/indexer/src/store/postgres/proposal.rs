@@ -228,7 +228,7 @@ async fn insert_proposal_extended(
 
 async fn insert_proposal_id_event(
     transaction: &mut Transaction<'_, Postgres>,
-    table: &str,
+    table: &'static str,
     row: &ProposalIdWrite,
 ) -> Result<(), PostgresIndexerRunnerStoreError> {
     let sql = format!(
@@ -242,7 +242,7 @@ async fn insert_proposal_id_event(
          ON CONFLICT (id) DO NOTHING"
     );
 
-    sqlx::query(&sql)
+    sqlx::query(AssertSqlSafe(sql))
         .bind(&row.id)
         .bind(row.common.chain_id)
         .bind(&row.common.dao_code)
@@ -403,7 +403,7 @@ async fn relink_existing_proposal_to_raw_id(
              WHERE proposal_ref = $1
                AND proposal_id <> $1"
         );
-        sqlx::query(&sql)
+        sqlx::query(AssertSqlSafe(sql))
             .bind(&row.id)
             .execute(&mut **transaction)
             .await?;
@@ -930,9 +930,9 @@ async fn insert_proposal_deadline_extension(
 
 async fn insert_governor_parameter_change(
     transaction: &mut Transaction<'_, Postgres>,
-    table: &str,
-    old_column: &str,
-    new_column: &str,
+    table: &'static str,
+    old_column: &'static str,
+    new_column: &'static str,
     row: &GovernorParameterChangeWrite,
 ) -> Result<(), PostgresIndexerRunnerStoreError> {
     let sql = format!(
@@ -948,7 +948,7 @@ async fn insert_governor_parameter_change(
          ON CONFLICT (id) DO NOTHING"
     );
 
-    sqlx::query(&sql)
+    sqlx::query(AssertSqlSafe(sql))
         .bind(&row.id)
         .bind(row.common.chain_id)
         .bind(&row.common.dao_code)

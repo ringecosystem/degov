@@ -1,7 +1,7 @@
 use sqlx::{Postgres, QueryBuilder};
 
 pub(super) fn push_page(
-    query: &mut QueryBuilder<'_, Postgres>,
+    query: &mut QueryBuilder<Postgres>,
     offset: Option<i32>,
     limit: Option<i32>,
 ) {

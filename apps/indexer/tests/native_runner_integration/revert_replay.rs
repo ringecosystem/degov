@@ -7,6 +7,7 @@ use axum::{Json, Router, http::StatusCode, routing::post};
 use degov_datalens_indexer::EvmRpcChainTool;
 use ethabi::{ParamType, decode, ethereum_types::U256};
 use sha3::{Digest, Keccak256};
+use sqlx::AssertSqlSafe;
 
 use super::*;
 
@@ -320,10 +321,10 @@ async fn test_unlock_execution_replay_persists_three_calls_and_checkpoint_in_pos
         .connect(&database_url)
         .await?;
     let schema = format!("unlock_replay_{}", std::process::id());
-    sqlx::query(&format!("CREATE SCHEMA {schema}"))
+    sqlx::query(AssertSqlSafe(format!("CREATE SCHEMA {schema}")))
         .execute(&pool)
         .await?;
-    sqlx::query(&format!("SET search_path TO {schema}"))
+    sqlx::query(AssertSqlSafe(format!("SET search_path TO {schema}")))
         .execute(&pool)
         .await?;
     let result = async {
@@ -367,7 +368,7 @@ async fn test_unlock_execution_replay_persists_three_calls_and_checkpoint_in_pos
         Ok(())
     }
     .await;
-    sqlx::query(&format!("DROP SCHEMA {schema} CASCADE"))
+    sqlx::query(AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
         .execute(&pool)
         .await?;
     result

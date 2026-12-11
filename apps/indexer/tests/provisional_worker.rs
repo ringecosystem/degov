@@ -21,7 +21,7 @@ use degov_datalens_indexer::{
     runtime::apply_migrations,
 };
 use ethabi::{Token, encode};
-use sqlx::{PgPool, Row, postgres::PgPoolOptions};
+use sqlx::{AssertSqlSafe, PgPool, Row, postgres::PgPoolOptions};
 use tokio::sync::{Mutex, MutexGuard};
 
 static SCHEMA_COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -1111,7 +1111,7 @@ impl TestDatabase {
         sqlx::query("DROP SCHEMA IF EXISTS squid_processor CASCADE")
             .execute(&setup_pool)
             .await?;
-        sqlx::query(&format!(r#"CREATE SCHEMA "{schema}""#))
+        sqlx::query(AssertSqlSafe(format!(r#"CREATE SCHEMA "{schema}""#)))
             .execute(&setup_pool)
             .await?;
         setup_pool.close().await;
@@ -1132,10 +1132,10 @@ impl TestDatabase {
         sqlx::query("DROP SCHEMA IF EXISTS squid_processor CASCADE")
             .execute(&self.pool)
             .await?;
-        sqlx::query(&format!(
+        sqlx::query(AssertSqlSafe(format!(
             r#"DROP SCHEMA IF EXISTS "{}" CASCADE"#,
             self.schema
-        ))
+        )))
         .execute(&self.pool)
         .await?;
 
@@ -1478,9 +1478,9 @@ async fn assert_final_rows(pool: &PgPool) -> Result<(), sqlx::Error> {
 }
 
 async fn active_provisional_count(pool: &PgPool, table: &str) -> Result<i64, sqlx::Error> {
-    sqlx::query_scalar(&format!(
+    sqlx::query_scalar(AssertSqlSafe(format!(
         "SELECT count(*)::BIGINT FROM {table} WHERE status = 'available'"
-    ))
+    )))
     .fetch_one(pool)
     .await
 }
@@ -1491,12 +1491,12 @@ async fn active_provisional_count_for(
     dao_code: &str,
     chain_id: i32,
 ) -> Result<i64, sqlx::Error> {
-    sqlx::query_scalar(&format!(
+    sqlx::query_scalar(AssertSqlSafe(format!(
         "SELECT count(*)::BIGINT FROM {table}
          WHERE status = 'available'
            AND dao_code = $1
            AND chain_id = $2"
-    ))
+    )))
     .bind(dao_code)
     .bind(chain_id)
     .fetch_one(pool)
@@ -1504,13 +1504,13 @@ async fn active_provisional_count_for(
 }
 
 async fn provisional_status(pool: &PgPool, table: &str) -> Result<String, sqlx::Error> {
-    sqlx::query_scalar(&format!("SELECT status FROM {table} LIMIT 1"))
+    sqlx::query_scalar(AssertSqlSafe(format!("SELECT status FROM {table} LIMIT 1")))
         .fetch_one(pool)
         .await
 }
 
 async fn table_count(pool: &PgPool, table: &str) -> Result<i64, sqlx::Error> {
-    sqlx::query_scalar(&format!("SELECT count(*)::BIGINT FROM {table}"))
+    sqlx::query_scalar(AssertSqlSafe(format!("SELECT count(*)::BIGINT FROM {table}")))
         .fetch_one(pool)
         .await
 }

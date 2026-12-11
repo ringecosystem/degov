@@ -10,7 +10,7 @@ use degov_datalens_indexer::runtime::{
     DelegateProfileScope, apply_migrations, apply_schema_migrations,
     repair_delegate_profiles_with_pool,
 };
-use sqlx::{PgPool, Row, postgres::PgPoolOptions};
+use sqlx::{AssertSqlSafe, PgPool, Row, postgres::PgPoolOptions};
 use tokio::sync::{Mutex, MutexGuard};
 
 const ZERO_ADDRESS: &str = "0x0000000000000000000000000000000000000000";
@@ -33,7 +33,7 @@ impl TestDatabase {
             .max_connections(1)
             .connect(&database_url)
             .await?;
-        sqlx::query(&format!(r#"CREATE SCHEMA "{schema}""#))
+        sqlx::query(AssertSqlSafe(format!(r#"CREATE SCHEMA "{schema}""#)))
             .execute(&setup_pool)
             .await?;
         setup_pool.close().await;
@@ -52,10 +52,10 @@ impl TestDatabase {
     }
 
     async fn cleanup(&self) -> Result<(), sqlx::Error> {
-        sqlx::query(&format!(
+        sqlx::query(AssertSqlSafe(format!(
             r#"DROP SCHEMA IF EXISTS "{}" CASCADE"#,
             self.schema
-        ))
+        )))
         .execute(&self.pool)
         .await?;
         Ok(())
@@ -69,7 +69,7 @@ impl Drop for TestDatabase {
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
             tokio::task::block_in_place(|| {
                 handle.block_on(async move {
-                    let _ = sqlx::query(&format!(r#"DROP SCHEMA IF EXISTS "{schema}" CASCADE"#))
+                    let _ = sqlx::query(AssertSqlSafe(format!(r#"DROP SCHEMA IF EXISTS "{schema}" CASCADE"#)))
                         .execute(&pool)
                         .await;
                 });

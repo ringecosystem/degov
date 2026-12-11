@@ -31,7 +31,7 @@ use degov_datalens_indexer::{
 };
 use ethabi::{Token, encode};
 use serde_json::{Value, json};
-use sqlx::{PgPool, Row, postgres::PgPoolOptions};
+use sqlx::{AssertSqlSafe, PgPool, Row, postgres::PgPoolOptions};
 use tokio::sync::{Mutex, MutexGuard};
 use tokio::time::{sleep, timeout};
 
@@ -60,10 +60,10 @@ impl TestDatabase {
         sqlx::query("DROP SCHEMA IF EXISTS squid_processor CASCADE")
             .execute(&pool)
             .await?;
-        sqlx::query(&format!(r#"CREATE SCHEMA "{schema}""#))
+        sqlx::query(AssertSqlSafe(format!(r#"CREATE SCHEMA "{schema}""#)))
             .execute(&pool)
             .await?;
-        sqlx::query(&format!(r#"SET search_path TO "{schema}""#))
+        sqlx::query(AssertSqlSafe(format!(r#"SET search_path TO "{schema}""#)))
             .execute(&pool)
             .await?;
         apply_migrations(&pool).await?;
@@ -80,10 +80,10 @@ impl TestDatabase {
         sqlx::query("DROP SCHEMA IF EXISTS squid_processor CASCADE")
             .execute(&self.pool)
             .await?;
-        sqlx::query(&format!(
+        sqlx::query(AssertSqlSafe(format!(
             r#"DROP SCHEMA IF EXISTS "{}" CASCADE"#,
             self.schema
-        ))
+        )))
         .execute(&self.pool)
         .await?;
 
@@ -102,7 +102,7 @@ impl Drop for TestDatabase {
                     let _ = sqlx::query("DROP SCHEMA IF EXISTS squid_processor CASCADE")
                         .execute(&pool)
                         .await;
-                    let _ = sqlx::query(&format!(r#"DROP SCHEMA IF EXISTS "{schema}" CASCADE"#))
+                    let _ = sqlx::query(AssertSqlSafe(format!(r#"DROP SCHEMA IF EXISTS "{schema}" CASCADE"#)))
                         .execute(&pool)
                         .await;
                 });
@@ -1689,7 +1689,7 @@ async fn test_postgres_token_projection_waits_for_delegate_profile_backfill_lock
     .await?;
 
     const REPAIR_GATE_LOCK: i64 = 9_202_026;
-    sqlx::query(&format!(
+    sqlx::query(AssertSqlSafe(format!(
         "CREATE FUNCTION wait_for_delegate_profile_repair_gate() RETURNS trigger
          LANGUAGE plpgsql AS $$
          BEGIN
@@ -1699,7 +1699,7 @@ async fn test_postgres_token_projection_waits_for_delegate_profile_backfill_lock
            RETURN NEW;
          END
          $$"
-    ))
+    )))
     .execute(&database.pool)
     .await?;
     sqlx::query(
@@ -4156,7 +4156,7 @@ fn content_length(headers: &[u8]) -> Option<usize> {
 }
 
 async fn assert_table_count(pool: &PgPool, table: &str, expected: i64) -> Result<(), sqlx::Error> {
-    let count: i64 = sqlx::query(&format!("SELECT count(*)::BIGINT FROM {table}"))
+    let count: i64 = sqlx::query(AssertSqlSafe(format!("SELECT count(*)::BIGINT FROM {table}")))
         .fetch_one(pool)
         .await?
         .get(0);
