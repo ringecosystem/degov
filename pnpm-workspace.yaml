@@ -2,6 +2,8 @@ packages:
   - "apps/web"
 
 overrides:
+  "semver@>=6.0.0 <6.3.2": 6.3.2
+  "semver@>=7.0.0 <7.8.6": 7.8.6
   "@babel/core": ^7.29.6
   "@coinbase/cdp-sdk>abitype": 1.2.3
   "@hono/node-server": ^2.1.3
