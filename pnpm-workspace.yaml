@@ -18,6 +18,7 @@ overrides:
   deepmerge-ts: ^8.0.0
   dompurify: 3.5.0
   effect: ^3.22.1
+  es-toolkit: 1.53.1
   fast-copy: ^4.1.0
   fast-uri: ^3.1.9
   follow-redirects: ^1.16.1
