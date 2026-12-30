@@ -12,7 +12,7 @@ overrides:
   "brace-expansion@<2": 1.1.21
   "brace-expansion@>=2 <3": 2.1.7
   "brace-expansion@>=4 <6": 5.0.12
-  "minimatch@>=7.0.0 <11.0.10": 11.0.10
+  "minimatch@>=7.0.0 <11.0.25": 11.0.25
   browserslist: ^4.28.7
   "css-what@<8.1.0": ^8.1.0
   deepmerge-ts: ^8.0.0
@@ -38,6 +38,7 @@ overrides:
   qr: 0.5.5
   "semver@>=6.0.0 <6.3.2": 6.3.2
   "semver@>=7.0.0 <7.8.6": 7.8.6
+  "ua-parser-js@>=1.0.0 <1.0.42": 1.0.42
   sharp: ^0.35.4
   socket.io-parser: ^4.2.7
   source-map-js: ^1.2.2
